@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#111c24">
+  <!-- Set the deployed HTTPS Worker origin here to enable optional accounts and rankings. -->
+  <meta name="cratetrail-api" content="">
+  <meta name="description" content="A quiet collection of original box-pushing puzzles. Play, think, undo, and find your way.">
+  <title>CrateTrail — Make room for what's next</title>
+  <link rel="icon" href="./icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <a class="skip" href="#game">Skip to game</a>
+  <header class="topbar">
+    <a class="brand" href="./" aria-label="CrateTrail home">
+      <img src="./icon.svg" alt="" width="42" height="42">
+      <span><strong>Crate<span>Trail</span></strong><small>SOKOBAN PUZZLES</small></span>
+    </a>
+    <nav class="top-actions" aria-label="Game navigation">
+      <button id="daily-btn" class="btn nav-btn"><span class="nav-symbol" aria-hidden="true">◈</span><span>Daily</span></button>
+      <button id="levels-btn" class="btn nav-btn"><span class="nav-symbol" aria-hidden="true">▦</span><span>Levels</span></button>
+      <button id="settings-btn" class="btn icon-btn" aria-label="Settings" title="Settings">⚙</button>
+    </nav>
+  </header>
+  <div class="layout">
+    <aside class="side-card" aria-label="Puzzle collections">
+      <div class="side-intro">
+        <span class="eyebrow">YOUR TRAIL</span>
+        <h2>One crate.<br>One clever move.</h2>
+        <p>Work through original puzzles at your own pace. Every box belongs on a marked tile.</p>
+      </div>
+      <div class="progress-card">
+        <div class="progress-label"><span>Trail progress</span><strong id="progress-label">0 / 0</strong></div>
+        <div class="progress-track" role="progressbar" id="progress-bar" aria-label="Completed puzzles" aria-valuemin="0" aria-valuemax="1" aria-valuenow="0"><span id="progress-fill"></span></div>
+        <small id="progress-caption">Start with any collection.</small>
+      </div>
+      <h3 class="side-heading">Collections <span id="pack-count"></span></h3>
+      <div id="pack-list" class="pack-list"></div>
+      <div class="daily-card">
+        <span aria-hidden="true" class="daily-icon">◈</span>
+        <div><strong>Daily trail</strong><p>A new challenge picked from the collection each day. Your score stays here on this device.</p></div>
+        <label class="date-label" for="daily-date">Choose a date</label>
+        <div class="date-row"><input type="date" id="daily-date"><button class="btn" id="daily-open-btn">Play</button></div>
+      </div>
+    </aside>
+
+    <main class="game-card" id="game" tabindex="-1">
+      <div class="game-heading">
+        <div>
+          <div class="level-kicker" id="level-kicker">Preparing your trail</div>
+          <h1 id="level-title">Loading puzzle…</h1>
+          <p id="level-description" class="level-description">Push all crates onto targets.</p>
+        </div>
+        <button class="btn ghost" id="pause-btn" aria-label="Pause game"><span aria-hidden="true">Ⅱ</span> <span class="pause-label">Pause</span></button>
+      </div>
+      <div class="stat-row" aria-label="Puzzle statistics">
+        <div class="stat"><span class="stat-icon" aria-hidden="true">↗</span><div><span class="stat-label">Moves</span><strong id="moves">0</strong></div></div>
+        <div class="stat"><span class="stat-icon" aria-hidden="true">▣</span><div><span class="stat-label">Pushes</span><strong id="pushes">0</strong></div></div>
+        <div class="stat" id="time-stat"><span class="stat-icon" aria-hidden="true">◷</span><div><span class="stat-label">Time</span><strong id="elapsed">0:00</strong></div></div>
+        <div class="stat goal-stat"><span class="stat-icon goal-icon" aria-hidden="true">◎</span><div><span class="stat-label">Placed</span><strong id="placed">0 / 0</strong></div></div>
+      </div>
+
+      <div class="online-strip"><div><span class="online-indicator"></span><span id="account-status">Playing locally</span></div><div><button id="account-btn" class="btn mini-btn" aria-label="Sign in with GitHub">Sign in with GitHub</button><button id="leaderboard-btn" class="btn mini-btn"><span aria-hidden="true">♜</span> Rankings</button></div></div>
+      <div class="rank-banner" id="rank-banner" hidden><span id="rank-message">Ranked run · server clock continues until submission.</span><button class="btn mini-btn" id="rank-cancel-btn">Switch to guest</button></div>
+      <div class="play-area">
+        <div class="board-frame">
+          <div class="board-top"><span><i></i> PUZZLE FLOOR</span><span id="board-size"></span></div>
+          <div id="board" class="board" role="img" aria-label="Puzzle board"></div>
+          <div id="board-feedback" class="board-feedback" role="status" aria-live="polite">Ready when you are.</div>
+        </div>
+      </div>
+
+      <div class="toolbar" aria-label="Puzzle actions">
+        <button class="btn tool-btn" id="undo-btn" title="Undo (U or Z)"><span aria-hidden="true">↶</span> Undo</button>
+        <button class="btn tool-btn" id="restart-btn" title="Restart (R)"><span aria-hidden="true">↻</span> Restart</button>
+        <button class="btn tool-btn hint-btn" id="hint-btn" title="Show guide step (H)"><span aria-hidden="true">✦</span> Hint</button>
+      </div>
+      <div id="hint-message" class="hint-message" role="status" hidden></div>
+      <div class="under-board">
+        <div class="legend" aria-label="Board legend">
+          <span><i class="legend-crate"></i>Crate</span><span><i class="legend-target"></i>Target</span><span><i class="legend-solved"></i>Placed</span>
+        </div>
+        <div class="level-nav">
+          <button class="btn arrow-button" id="prev-level-btn" aria-label="Previous level">←</button>
+          <span id="level-position">Level 1</span>
+          <button class="btn arrow-button" id="next-level-btn" aria-label="Next level">→</button>
+        </div>
+      </div>
+    </main>
+
+    <aside class="control-card" aria-label="Game controls">
+      <div class="control-heading"><span class="eyebrow">YOUR MOVE</span><h2>Take the next step.</h2><p>Use the arrows below, your keyboard, or swipe on the board.</p></div>
+      <div class="dpad" role="group" aria-label="Direction controls">
+        <button class="dpad-key up" data-dir="U" aria-label="Move up">↑</button>
+        <button class="dpad-key left" data-dir="L" aria-label="Move left">←</button>
+        <span aria-hidden="true" class="dpad-center">◆</span>
+        <button class="dpad-key right" data-dir="R" aria-label="Move right">→</button>
+        <button class="dpad-key down" data-dir="D" aria-label="Move down">↓</button>
+      </div>
+      <div class="shortcuts">
+        <h3>Keyboard</h3>
+        <div><span>Move</span><kbd>↑←↓→</kbd><kbd>WASD</kbd></div>
+        <div><span>Undo</span><kbd>U</kbd><kbd>Z</kbd></div>
+        <div><span>Restart</span><kbd>R</kbd></div>
+        <div><span>Hint</span><kbd>H</kbd></div>
+      </div>
+      <div class="tip">
+        <span aria-hidden="true">✳</span><div><strong>Think before you push.</strong><p>You can push a crate, never pull it. Keep room to get around it. Undo is always available.</p></div>
+      </div>
+      <div class="local-note"><span class="local-dot"></span> Progress saved on this device</div>
+    </aside>
+  </div>
+  <footer class="footer"><span>Original puzzles. No ads. Guest play always available.</span><span>Built for curious minds · CrateTrail</span></footer>
+
+  <dialog id="levels-dialog" class="modal wide" aria-labelledby="levels-title">
+    <div class="modal-head"><div><span class="eyebrow">PICK YOUR PATH</span><h2 id="levels-title">Puzzle collections</h2></div><button id="levels-close" class="btn icon-btn" aria-label="Close levels">×</button></div>
+    <p class="modal-text">Start any collection. Complete puzzles to open the next one in that trail.</p>
+    <label class="field-label" for="pack-select">Collection</label><select id="pack-select"></select>
+    <div id="level-grid" class="level-grid"></div>
+    <div class="modal-foot"><span class="key-description"><i class="open-dot"></i>Available</span><span class="key-description"><i class="solved-dot"></i>Completed</span><span class="key-description"><i class="locked-dot"></i>Locked</span></div>
+  </dialog>
+  <dialog id="settings-dialog" class="modal" aria-labelledby="settings-title">
+    <div class="modal-head"><div><span class="eyebrow">MAKE IT YOURS</span><h2 id="settings-title">Settings</h2></div><button id="settings-close" class="btn icon-btn" aria-label="Close settings">×</button></div>
+    <div class="settings-row"><div><label for="theme-select">Theme</label><small>Choose your workspace colors.</small></div><select id="theme-select"><option value="dark">Midnight</option><option value="light">Daybreak</option></select></div>
+    <label class="settings-row"><span>Show timer<small>Hide it for a quieter puzzle.</small></span><input type="checkbox" id="timer-toggle"></label>
+    <label class="settings-row"><span>Reduce motion<small>Less movement on screen.</small></span><input type="checkbox" id="motion-toggle"></label>
+    <p class="modal-text storage-note">Settings and puzzle progress are saved in this browser. They do not sync to another device.</p>
+    <button id="delete-scores-btn" class="btn danger" hidden>Remove my public scores…</button>
+    <button id="reset-progress-btn" class="btn danger">Reset local progress…</button>
+  </dialog>
+  <dialog id="delete-scores-dialog" class="modal" aria-labelledby="delete-scores-title">
+    <div class="modal-head"><h2 id="delete-scores-title">Remove your public scores?</h2></div><p class="modal-text">This removes your public leaderboard history and ranked attempts. First-solver placements may change. Your private local progress stays on this device.</p><div class="modal-actions"><button class="btn" id="delete-scores-cancel">Keep scores</button><button class="btn danger" id="delete-scores-confirm">Remove public scores</button></div>
+  </dialog>
+  <dialog id="reset-dialog" class="modal" aria-labelledby="reset-title">
+    <div class="modal-head"><h2 id="reset-title">Reset all progress?</h2></div><p class="modal-text">Completed puzzles, best scores and unfinished attempts on this device will be removed. Your theme and controls will stay.</p><div class="modal-actions"><button class="btn" id="reset-cancel-btn">Keep progress</button><button class="btn danger" id="reset-confirm-btn">Reset progress</button></div>
+  </dialog>
+  <dialog id="pause-dialog" class="modal" aria-labelledby="pause-title">
+    <div class="pause-illustration" aria-hidden="true">Ⅱ</div><span class="eyebrow">TAKE YOUR TIME</span><h2 id="pause-title">Trail paused.</h2><p class="modal-text">Your progress is safe. The timer is stopped.</p><button class="btn primary full" id="resume-btn">Resume puzzle</button>
+  </dialog>
+  <dialog id="victory-dialog" class="modal victory" aria-labelledby="victory-title">
+    <div class="victory-illustration" aria-hidden="true"><span>✓</span><i></i><i></i><i></i></div>
+    <span class="eyebrow">EVERY CRATE IN ITS PLACE</span><h2 id="victory-title">Trail cleared!</h2><p id="victory-copy" class="modal-text">Nice work.</p>
+    <div id="victory-stats" class="victory-stats"></div>
+    <button class="btn primary full" id="next-btn">Next puzzle →</button>
+    <button class="btn full score-submit" id="submit-score-btn" hidden>Retry verified score submission</button><p id="score-status" class="modal-text" role="status" hidden></p>
+    <div class="modal-actions"><button class="btn" id="replay-btn">Play again</button><button class="btn" id="victory-close">View board</button></div>
+  </dialog>
+  <dialog id="leaderboard-dialog" class="modal wide" aria-labelledby="leaderboard-title">
+    <div class="modal-head"><div><span class="eyebrow">PLAY TOGETHER</span><h2 id="leaderboard-title">Global rankings</h2></div><button id="leaderboard-close" class="btn icon-btn" aria-label="Close rankings">×</button></div>
+    <p class="modal-text" id="leaderboard-scope">Current puzzle</p>
+    <div id="ranked-first" class="first-solver" hidden></div>
+    <label class="field-label" for="rank-category">Rank by</label><select id="rank-category" class="rank-category"><option value="time">Fastest verified online attempt</option><option value="pushes">Fewest pushes</option><option value="moves">Fewest moves</option></select>
+    <div id="leaderboard-state" role="status" class="ranking-state">Scores are unavailable until the ranking service is connected.</div>
+    <table class="rank-table" id="rank-table" hidden><thead><tr><th>Rank</th><th>Player</th><th>Time</th><th>Pushes</th><th>Moves</th></tr></thead><tbody id="rank-rows"></tbody></table>
+    <p class="modal-text">Rankings count the submitted legal replay. Global time is measured by the server from the ranked start through completion submission, including pauses and network delay. Reference solutions are public. This is not proof of manual play or an optimal solution.</p>
+    <button id="ranking-signin-btn" class="btn" hidden>Sign in with GitHub</button>
+    <div id="ranked-start-panel" hidden><p class="modal-text">Start a fresh ranked run. The server starts the clock now. When you solve the puzzle, your move replay and public GitHub username will be submitted automatically. You can switch to guest at any time before solving.</p><button class="btn primary full" id="ranked-start-btn">Start ranked run &amp; submit on solve</button></div>
+  </dialog>
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+  <noscript><p class="noscript">CrateTrail needs JavaScript to run. Enable it and reload this page.</p></noscript>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
