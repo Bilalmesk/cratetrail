@@ -51,4 +51,4 @@ CHROMIUM_PATH=/path/to/chromium node tests/ranked-ui.test.mjs
 
 The ranked UI test uses synthetic local API responses, not a real GitHub sign-in or deployed leaderboard.
 
-The project uses the classic Sokoban rules, reimplemented independently. Artwork, styling, puzzle layout and code were created for CrateTrail; no BOXXY assets or levels are included.
+CrateTrail is an independently developed game based on the classic Sokoban puzzle rules. Its artwork, styling, code, and all 1,000 puzzle layouts were created specifically for CrateTrail.
