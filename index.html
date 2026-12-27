@@ -151,10 +151,10 @@
     <div class="modal-head"><div><span class="eyebrow">PLAY TOGETHER</span><h2 id="leaderboard-title">Global rankings</h2></div><button id="leaderboard-close" class="btn icon-btn" aria-label="Close rankings">×</button></div>
     <p class="modal-text" id="leaderboard-scope">Current puzzle</p>
     <div id="ranked-first" class="first-solver" hidden></div>
-    <label class="field-label" for="rank-category">Rank by</label><select id="rank-category" class="rank-category"><option value="time">Fastest verified online attempt</option><option value="pushes">Fewest pushes</option><option value="moves">Fewest moves</option></select>
+    <label class="field-label" for="rank-category">Rank by</label><select id="rank-category" class="rank-category"><option value="time">Fastest recorded online attempt</option><option value="pushes">Fewest pushes</option><option value="moves">Fewest moves</option></select>
     <div id="leaderboard-state" role="status" class="ranking-state">Scores are unavailable until the ranking service is connected.</div>
     <table class="rank-table" id="rank-table" hidden><thead><tr><th>Rank</th><th>Player</th><th>Time</th><th>Pushes</th><th>Moves</th></tr></thead><tbody id="rank-rows"></tbody></table>
-    <p class="modal-text">Rankings count the submitted legal replay. Global time is measured by the server from the ranked start through completion submission, including pauses and network delay. Reference solutions are public. This is not proof of manual play or an optimal solution.</p>
+    <p class="modal-text">Rankings count the submitted legal replay. The first verified submission is the earliest accepted replay still listed. Dates show submission day in UTC. Global time is measured by the server from the ranked start through completion submission, including pauses and network delay. Reference solutions are public. This is not proof of manual play or an optimal solution.</p>
     <button id="ranking-signin-btn" class="btn" hidden>Sign in with GitHub</button>
     <div id="ranked-start-panel" hidden><p class="modal-text">Start a fresh ranked run. The server starts the clock now. When you solve the puzzle, your move replay and public GitHub username will be submitted automatically. You can switch to guest at any time before solving.</p><button class="btn primary full" id="ranked-start-btn">Start ranked run &amp; submit on solve</button></div>
   </dialog>

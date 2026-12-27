@@ -420,6 +420,20 @@ function resultValid(r){
   return r&&safeLogin(r.login)&&Number.isSafeInteger(r.moves)&&r.moves>=0&&Number.isSafeInteger(r.pushes)&&r.pushes>=0&&r.pushes<=r.moves&&Number.isSafeInteger(r.elapsedMs)&&r.elapsedMs>=0;
 }
 function globalTime(ms){const x=Math.max(0,Math.floor(ms/1000));return Math.floor(x/60)+':'+String(x%60).padStart(2,'0')+'.'+String(Math.floor(ms%1000/10)).padStart(2,'0');}
+// Completion dates come from accepted server submissions, never the local timer.
+function completionDate(ms){
+  if(Number.isSafeInteger(ms)&&ms>=0){
+    const date=new Date(ms);
+    if(date.getUTCFullYear()<=9999){
+      const time=document.createElement('time');time.className='rank-completion';
+      time.dateTime=date.toISOString();time.textContent=time.dateTime.slice(0,10)+' UTC';
+      return time;
+    }
+  }
+  // A missing or invalid date must not remove or re-rank an otherwise valid score.
+  const unavailable=document.createElement('span');unavailable.className='rank-completion';unavailable.textContent='Date unavailable';
+  return unavailable;
+}
 function updateScoreButton(){
   if(!state||!level)return;
   const btn=$('submit-score-btn'), txt=$('score-status');
@@ -461,12 +475,13 @@ async function openRankings(){
     if(epoch!==leaderboardEpoch||!dlg.open||level.id!==l.id)return;
     if(r.levelId!==l.id||r.revision!==l.revision||r.category!==category||!Array.isArray(r.entries))throw Error('invalid board');
     if(resultValid(r.firstSolver)){
-      first.textContent='First verified solve: @'+r.firstSolver.login+' · '+globalTime(r.firstSolver.elapsedMs);
+      first.textContent='First verified submission: @'+r.firstSolver.login+' · '+globalTime(r.firstSolver.elapsedMs);
+      first.append(completionDate(r.firstSolver.completedAt));
       first.hidden=false;
     }
     const rows=r.entries.slice(0,100).filter(e=>resultValid(e)&&Number.isSafeInteger(e.rank)&&e.rank>=1);
     if(!rows.length){stateEl.textContent='No verified scores yet for this puzzle.';return;}
-    for(const e of rows){const tr=document.createElement('tr');for(const text of [e.rank,'@'+e.login,globalTime(e.elapsedMs),e.pushes,e.moves]){const td=document.createElement('td');td.textContent=text;tr.append(td);}$('rank-rows').append(tr);}
+    for(const e of rows){const tr=document.createElement('tr');for(const text of [e.rank,'@'+e.login,globalTime(e.elapsedMs),e.pushes,e.moves]){const td=document.createElement('td');td.textContent=text;tr.append(td);}tr.cells[1].append(completionDate(e.completedAt));$('rank-rows').append(tr);}
     stateEl.hidden=true;table.hidden=false;
   }catch{if(epoch===leaderboardEpoch&&dlg.open)stateEl.textContent='Could not fetch global rankings. Try again when the service is available.';}
 }
