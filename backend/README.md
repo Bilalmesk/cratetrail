@@ -2,41 +2,69 @@
 
 Guests play without an account. For shared rankings, this Worker issues CrateTrail guest identities: a nickname is public, optional and not unique. A private recovery code moves the same ranked identity to another browser. The static GitHub Pages game works without this service. Deploy this separate Cloudflare Worker only when the owner is ready. An unconfigured/failed API is not a working global leaderboard. There is no GitHub access token, GitHub secret, or database credential in the game.
 
-## One-time setup on the existing Cloudflare account
+## Production deployment on the existing Cloudflare account
 
-Use the **Workers Free** plan; do not upgrade a plan or change billing to host this game. Free D1 and Workers have daily quotas, shared with other resources on the same account. Monitor usage; when quotas are reached, online features can be temporarily unavailable while local gameplay still works.
+Use the **Workers Free** plan. Do not upgrade billing or create another worker or database for this installation. Workers and D1 have account-wide free quotas, shared with other applications; the local game continues to work if the ranking service reaches its quota.
 
-These commands use the existing Wrangler workflow. On Windows Command Prompt or PowerShell use `npx.cmd`; on macOS/Linux use `npx`. Node 22.13+ (Node 24 recommended) and Git are needed. Once the repository is published, clone it or download its source; run the commands from the **backend** subdirectory. The Worker bundles the same root `engine.js` and `levels.js` as the game.
+The dedicated production configuration lives in `backend/wrangler.toml`:
 
-1. Check the existing login:
-   ```cmd
-   npx.cmd wrangler@4 whoami
-   ```
-   If it is not logged in, run `npx.cmd wrangler@4 login` and authorize the existing Cloudflare account in the browser. Do not create another account.
-2. Create a new, dedicated D1 database (do **not** reuse the inbox database):
-   ```cmd
-   npx.cmd wrangler@4 d1 create cratetrail
-   ```
-   Copy only the returned database ID into the `database_id` field of `wrangler.toml`. Leave the binding name `DB` and database name `cratetrail` unchanged.
-   ```cmd
-   npx.cmd wrangler@4 d1 migrations apply cratetrail --remote
-   npx.cmd wrangler@4 deploy
-   ```
-   The first deployment should fail closed until its origin and rate-limit secret are set. Record the **actual** Worker URL printed by Wrangler. Set `API_ORIGIN` in `wrangler.toml` to that HTTPS origin, without a path. Keep `FRONTEND_URL` equal to the full Pages project URL including the final slash. On an existing deployment apply **all** pending versioned migrations: `0002_guests.sql` adds guest storage; `0003_guest_restore_receipts.sql` adds bounded private restore receipts. Neither migration resets scores, identities, outstanding recovery codes, or first-solver order.
-3. Generate the rate-limit secret locally and send it to Wrangler without printing it in chat. No GitHub OAuth app, GitHub client ID, or GitHub secret is needed for guest creation, recovery, or rankings.
-   ```cmd
-   node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))" | npx.cmd wrangler@4 secret put RATE_KEY
-   npx.cmd wrangler@4 deploy
-   ```
-   Keep observability/request logs off, and keep secrets out of the repository, Pages, issue trackers, and chat. Optional backwards-compatible GitHub sign-in can be enabled separately with a dedicated OAuth App, an exact `<worker-origin>/auth/callback`, the public `GITHUB_CLIENT_ID` var, and `npx.cmd wrangler@4 secret put GITHUB_CLIENT_SECRET`. It requests no scopes. Without these, only the legacy OAuth routes return `503 github_not_configured`.
-4. Verify the **actual** deployed endpoint before enabling online UI. Replace the example Worker URL in these commands if Cloudflare printed a different one.
-   ```cmd
-   curl.exe -i -H "Origin: https://bilalmesk.github.io" "https://cratetrail-api.bilal-inbox-test.workers.dev/api/session"
-   curl.exe -i "https://cratetrail-api.bilal-inbox-test.workers.dev/api/leaderboard?levelId=trail-001&revision=eae35c566ef3b064e90c1da3a12e5148247c6c57a2446f5c6cdd942e366b03e0"
-   curl.exe -i -H "Origin: https://unrelated.example" "https://cratetrail-api.bilal-inbox-test.workers.dev/api/session"
-   ```
-   Expect **401** `sign_in_required` and exact CORS origin (not 503); **200** board JSON with an empty entries list/firstSolver=null on a newly created database; **403** foreign origin with no CORS allow-origin header. Any 503/config error means stop and check D1 binding, migration, API origin and secrets. The static game is still usable.
-5. Set the public `<meta name="cratetrail-api" content="...">` in the root `index.html` to that verified HTTPS Worker origin. Publish the updated Pages file through the normal repo workflow. Restrict Pages scripts to reviewed local code (CSP `script-src 'self'`, `connect-src 'self' <verified-worker-origin>`, `object-src 'none'`, `base-uri 'self'`; adapt other directives only to actual game assets). Test the guest flow from two independent browser profiles on the final Pages URL. Use the same nickname in both; explicitly start and submit one verified attempt each. Check the three categories, first recorded submission, player count and each guest’s position. Privately transfer one guest and verify only its old bearer loses access. Do not print tokens or recovery codes in test output. Do not advertise global scores as live until this passes.
+| Resource | Value |
+| --- | --- |
+| Worker | `cratetrail-rankings-306e5751c71a61b7` |
+| API origin | `https://cratetrail-rankings-306e5751c71a61b7.bilal-inbox-test.workers.dev` |
+| Frontend | `https://bilalmesk.github.io/cratetrail/` |
+| D1 binding | `DB`, database `cratetrail-rankings-306e5751c71a61b7` |
+| D1 database ID | `c8d159f1-e5e8-4b69-9768-e5aeb978a83a` |
+
+Do not bind this service to another application's database. The D1 identifier and allowed origins are configuration, not secret credentials. The frontend URL includes its project path and final slash; the API URL is an HTTPS origin with no path.
+
+### 1. Check migrations and the production secret
+
+The database and Worker have already been provisioned. Confirm the dedicated database has all three versioned migrations in `backend/migrations/` before publishing the API:
+
+- `0001_init.sql`: initial ranking tables.
+- `0002_guests.sql`: guest identities and recovery storage.
+- `0003_guest_restore_receipts.sql`: bounded recovery receipts for interrupted transfers.
+
+Apply only pending migrations through Wrangler's migration tracker. With an already authorized Cloudflare CLI, from `backend/`:
+
+```sh
+npx --yes wrangler@4.177.0 d1 migrations list DB --remote
+npx --yes wrangler@4.177.0 d1 migrations apply DB --remote
+```
+
+On Windows use `npx.cmd` in place of `npx`. Do not recreate tables, manually reapply completed SQL or reset the database; upgrades must retain existing scores, identities and outstanding recovery codes.
+
+In the dedicated Worker settings, set `RATE_KEY` as an encrypted **runtime secret** under Variables and Secrets if it has not already been set. Use a cryptographically random key (at least 32 bytes; for example, 64 hexadecimal characters). Keep the existing key across ordinary deployments. `[secrets].required` in Wrangler declares its name, not its value. Do not put it in build environment variables, a plain-text variable, command arguments, the repository, the Pages frontend or chat. The API refuses operation when this secret or the D1 binding is missing. Keep observability and preview URLs off. No OAuth credentials or GitHub sign-in are required for guest rankings.
+
+### 2. Connect Git Builds to the dedicated Worker
+
+In the Worker’s **Settings → Builds**, connect the existing GitHub repository and use the following production settings:
+
+| Git Builds field | Value |
+| --- | --- |
+| Repository | `Bilalmesk/cratetrail` |
+| Production branch | `main` |
+| Root directory | `backend` |
+| Build command | `npm test` |
+| Deploy command | `npx --yes wrangler@4.177.0 deploy --strict` |
+| Non-production branch deployments | Off |
+
+Use Node 22.13 or newer (Node 24 recommended). The test suite uses Node's built-in SQLite and the application's real SQL; it does not need production data or the runtime secret. Wrangler bundles the shared `engine.js` and `levels.js` from the root of the same checkout. Strict deploy refuses conflicting remote changes; resolve genuine conflicts with the documented production configuration rather than bypassing it. If the first connection did not start a production build, use the Build dashboard's retry/build control when available. Check the build logs and deployed version's commit before activating the frontend. Do not use Git Builds to apply remote migrations automatically.
+
+### 3. Verify the running API
+
+From Windows Command Prompt or PowerShell (use `curl` instead of `curl.exe` on macOS/Linux):
+
+```cmd
+curl.exe -i -H "Origin: https://bilalmesk.github.io" "https://cratetrail-rankings-306e5751c71a61b7.bilal-inbox-test.workers.dev/api/session"
+curl.exe -i "https://cratetrail-rankings-306e5751c71a61b7.bilal-inbox-test.workers.dev/api/leaderboard?levelId=trail-001&revision=eae35c566ef3b064e90c1da3a12e5148247c6c57a2446f5c6cdd942e366b03e0"
+curl.exe -i -H "Origin: https://unrelated.example" "https://cratetrail-rankings-306e5751c71a61b7.bilal-inbox-test.workers.dev/api/session"
+```
+
+Expect **401** JSON `sign_in_required` with the exact allowed CORS origin, **200** board JSON (empty entries and null first solver only on a fresh database), and **403** for the unrelated origin without an allow-origin header. A default Hello World response is not the rankings API; inspect Git Builds and the deployed version. Any unexpected response or configuration failure means stop and verify deployment, D1 migrations, origins and the runtime secret.
+
+The root Pages `<meta name="cratetrail-api" content="">` remains empty until the deployed API has been verified. When ready, set it to the exact verified HTTPS origin and restrict the Pages CSP `connect-src` to `'self'` and that origin. Keep scripts local and retain `object-src 'none'` and `base-uri 'self'`. After publishing, test with two independent browser profiles: same nickname but separate ranked identities, one explicitly consented verified attempt each, all three ranking categories, first accepted submission, player count and own position. Verify private transfer invalidates only the transferred identity's previous bearer. Print no bearer or recovery code. Do not advertise production rankings until these checks pass.
 
 ## Guest profile and private transfer
 
@@ -70,7 +98,7 @@ Only public display names, verified moves/pushes, completion timestamps and serv
 
 ## Verification and sources
 
-From `backend/`: `npm test` (Node 22.13+/24 built-in SQLite, no npm dependency installation). Tests use in-memory real SQL from the migration and mocked GitHub/OAuth responses, with exact shared engine. They cover state/PKCE, restricted scope, ticket attempts/expiry, origin checks, invalid replays, per-account identity, server time, independent boards, first acceptance order, idempotent completion and deletion/logout races. They also exercise duplicate guest names, private transfer rotation and replay, migration with populated pre-guest score rows, and personal placement outside the top 50. This is not deployed D1 or live end-to-end evidence. Before live deployment, a Worker/D1 local run can additionally apply migrations with `wrangler@4 d1 migrations apply cratetrail --local` and start `wrangler@4 dev --local`; use only dummy local secrets, never production secrets in a public checkout.
+From `backend/`: `npm test` (Node 22.13+/24 built-in SQLite, no npm dependency installation). Tests use in-memory real SQL from the migration and mocked GitHub/OAuth responses, with exact shared engine. They cover state/PKCE, restricted scope, ticket attempts/expiry, origin checks, invalid replays, per-account identity, server time, independent boards, first acceptance order, idempotent completion and deletion/logout races. They also exercise duplicate guest names, private transfer rotation and replay, migration with populated pre-guest score rows, and personal placement outside the top 50. This is not deployed D1 or live end-to-end evidence. For local integration tests, use `npx --yes wrangler@4.177.0 d1 migrations apply DB --local` and `npx --yes wrangler@4.177.0 dev --local`; use only dummy local secrets, never production secrets in a public checkout.
 
 Official references:
 - [GitHub OAuth registration](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/creating-an-oauth-app)
