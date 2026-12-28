@@ -73,7 +73,7 @@ try {
   assert.match(await page.locator('#level-kicker').innerText(),/Daily/i);
   await page.locator('#leaderboard-btn').click();
   assert.match(await page.locator('#leaderboard-state').innerText(),/not connected/);
-  assert(await page.locator('#account-btn').isDisabled());
+  assert(await page.locator('#account-btn').isEnabled(),'local profile is always available');
   await page.locator('#leaderboard-close').click();
   await page.locator('#settings-btn').click();
   await page.locator('#theme-select').selectOption('light');

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#111c24">
-  <!-- Set the deployed HTTPS Worker origin here to enable optional accounts and rankings. -->
+  <!-- Set the deployed HTTPS Worker origin here to enable verified guest rankings. -->
   <meta name="cratetrail-api" content="">
   <meta name="description" content="A quiet collection of original box-pushing puzzles. Play, think, undo, and find your way.">
   <title>CrateTrail — Make room for what's next</title>
@@ -62,8 +62,8 @@
         <div class="stat goal-stat"><span class="stat-icon goal-icon" aria-hidden="true">◎</span><div><span class="stat-label">Placed</span><strong id="placed">0 / 0</strong></div></div>
       </div>
 
-      <div class="online-strip"><div><span class="online-indicator"></span><span id="account-status">Playing locally</span></div><div><button id="account-btn" class="btn mini-btn" aria-label="Sign in with GitHub">Sign in with GitHub</button><button id="leaderboard-btn" class="btn mini-btn"><span aria-hidden="true">♜</span> Rankings</button></div></div>
-      <div class="rank-banner" id="rank-banner" hidden><span id="rank-message">Ranked run · server clock continues until submission.</span><button class="btn mini-btn" id="rank-cancel-btn">Switch to guest</button></div>
+      <div class="online-strip"><div><span class="online-indicator"></span><span id="account-status">Playing locally</span></div><div><button id="account-btn" class="btn mini-btn" aria-label="Open guest profile">Guest profile</button><button id="leaderboard-btn" class="btn mini-btn"><span aria-hidden="true">♜</span> Rankings</button></div></div>
+      <div class="rank-banner" id="rank-banner" hidden><span id="rank-message">Ranked run · server clock continues until submission.</span><button class="btn mini-btn" id="rank-cancel-btn">Continue locally</button></div>
       <div class="play-area">
         <div class="board-frame">
           <div class="board-top"><span><i></i> PUZZLE FLOOR</span><span id="board-size"></span></div>
@@ -109,7 +109,7 @@
       <div class="tip">
         <span aria-hidden="true">✳</span><div><strong>Think before you push.</strong><p>You can push a crate, never pull it. Keep room to get around it. Undo is always available.</p></div>
       </div>
-      <div class="local-note"><span class="local-dot"></span> Progress saved on this device</div>
+      <div class="local-note" id="local-note"><span class="local-dot"></span> Progress saved on this device</div>
     </aside>
   </div>
   <footer class="footer"><span>Original puzzles. No ads. Guest play always available.</span><span>Built for curious minds · CrateTrail</span></footer>
@@ -126,7 +126,7 @@
     <div class="settings-row"><div><label for="theme-select">Theme</label><small>Choose your workspace colors.</small></div><select id="theme-select"><option value="dark">Midnight</option><option value="light">Daybreak</option></select></div>
     <label class="settings-row"><span>Show timer<small>Hide it for a quieter puzzle.</small></span><input type="checkbox" id="timer-toggle"></label>
     <label class="settings-row"><span>Reduce motion<small>Less movement on screen.</small></span><input type="checkbox" id="motion-toggle"></label>
-    <p class="modal-text storage-note">Settings and puzzle progress are saved in this browser. They do not sync to another device.</p>
+    <p class="modal-text storage-note">Settings and puzzle progress are saved in this browser. Export a trail save from Guest profile to continue on another device.</p>
     <button id="delete-scores-btn" class="btn danger" hidden>Remove my public scores…</button>
     <button id="reset-progress-btn" class="btn danger">Reset local progress…</button>
   </dialog>
@@ -148,15 +148,33 @@
     <div class="modal-actions"><button class="btn" id="replay-btn">Play again</button><button class="btn" id="victory-close">View board</button></div>
   </dialog>
   <dialog id="leaderboard-dialog" class="modal wide" aria-labelledby="leaderboard-title">
-    <div class="modal-head"><div><span class="eyebrow">PLAY TOGETHER</span><h2 id="leaderboard-title">Global rankings</h2></div><button id="leaderboard-close" class="btn icon-btn" aria-label="Close rankings">×</button></div>
+    <div class="modal-head"><div><span class="eyebrow">PLAY TOGETHER</span><h2 id="leaderboard-title">Trail rankings</h2></div><button id="leaderboard-close" class="btn icon-btn" aria-label="Close rankings">×</button></div>
     <p class="modal-text" id="leaderboard-scope">Current puzzle</p>
+    <p id="personal-score" class="first-solver"></p><div id="my-rank" class="modal-text" role="status" hidden></div><div id="global-board" hidden>
     <div id="ranked-first" class="first-solver" hidden></div>
     <label class="field-label" for="rank-category">Rank by</label><select id="rank-category" class="rank-category"><option value="time">Fastest recorded online attempt</option><option value="pushes">Fewest pushes</option><option value="moves">Fewest moves</option></select>
-    <div id="leaderboard-state" role="status" class="ranking-state">Scores are unavailable until the ranking service is connected.</div>
+
     <table class="rank-table" id="rank-table" hidden><thead><tr><th>Rank</th><th>Player</th><th>Time</th><th>Pushes</th><th>Moves</th></tr></thead><tbody id="rank-rows"></tbody></table>
     <p class="modal-text">Rankings count the submitted legal replay. The first verified submission is the earliest accepted replay still listed. Dates show submission day in UTC. Global time is measured by the server from the ranked start through completion submission, including pauses and network delay. Reference solutions are public. This is not proof of manual play or an optimal solution.</p>
-    <button id="ranking-signin-btn" class="btn" hidden>Sign in with GitHub</button>
-    <div id="ranked-start-panel" hidden><p class="modal-text">Start a fresh ranked run. The server starts the clock now. When you solve the puzzle, your move replay and public GitHub username will be submitted automatically. You can switch to guest at any time before solving.</p><button class="btn primary full" id="ranked-start-btn">Start ranked run &amp; submit on solve</button></div>
+    </div><div id="leaderboard-state" role="status" class="ranking-state"></div>
+    <div id="ranked-start-panel" hidden><p class="modal-text">Start a fresh ranked run. Your puzzle starts over and the server starts its clock. Solving publishes your score as <strong dir="auto" id="public-name">Guest</strong>; the server checks your move replay. Your ordinary saves stay local.</p><button class="btn primary full" id="ranked-start-btn">Start ranked run &amp; submit on solve</button></div>
+  </dialog>
+  <dialog id="profile-dialog" class="modal" aria-labelledby="profile-title">
+    <div class="modal-head"><div><span class="eyebrow">TRAIL PASSPORT</span><h2 id="profile-title">Guest profile</h2></div><button id="profile-close" class="btn icon-btn" aria-label="Close guest profile">×</button></div>
+    <p class="modal-text">No account needed. Keep your place here, or take your trail to another device.</p>
+    <form id="name-form"><label class="field-label" for="guest-name">Player name <small>(optional)</small></label><div class="passport-row"><input id="guest-name" dir="auto" placeholder="Guest" autocomplete="off"><button class="btn" type="submit">Save name</button></div></form>
+    <section class="passport-section"><h3>Your portable save</h3><p>Includes your current board, moves, time, bests and settings. It contains no online ranking key.</p>
+      <div class="passport-actions"><button id="save-export" class="btn">↓ Export trail</button><button id="save-import" class="btn">↑ Import trail</button><input id="save-file" type="file" accept=".json,application/json" hidden></div>
+      <div id="save-preview" hidden><strong id="save-preview-title"></strong><p id="save-preview-copy"></p><p>This replaces local progress. Export your current trail first if you want to keep both. No imported score enters a global ranking.</p>
+        <div class="passport-actions"><button class="btn primary" id="import-continue">Continue saved trail</button><button class="btn" id="import-replay">Replay this puzzle</button><button class="btn" id="import-cancel">Cancel</button></div></div>
+    </section>
+    <details id="transfer-panel" class="passport-section" hidden><summary>Move your online ranking identity</summary><p><strong>Private key: keep it to yourself.</strong> Anyone with this file can take your ranking identity. Creating one invalidates every older key. Restoring it uses the key once and signs out the previous device. Transfer your puzzle save separately.</p>
+      <div class="passport-actions"><button id="transfer-export" class="btn">Create private key file</button><button id="transfer-import" class="btn">Choose private key file</button><input id="transfer-file" type="file" accept=".json,application/json" hidden></div>
+      <button id="transfer-confirm" class="btn danger" hidden>Replace this device’s ranking identity</button>
+      <div id="transfer-pending" hidden><p>A previously approved transfer is waiting for confirmation. Retry to recover the same identity. Until it is resolved you can still play locally.</p>
+        <div class="passport-actions"><button class="btn primary" id="transfer-retry">Retry pending transfer</button><button class="btn danger" id="transfer-abandon">Abandon unconfirmed transfer</button></div><label class="abandon-warning"><input type="checkbox" id="transfer-abandon-consent"> I understand abandoning may lose access to my ranking identity if the service completes the transfer later.</label></div>
+    </details>
+    <p id="profile-status" class="modal-text" role="status" aria-live="polite"></p>
   </dialog>
   <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
   <noscript><p class="noscript">CrateTrail needs JavaScript to run. Enable it and reload this page.</p></noscript>

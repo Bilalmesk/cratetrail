@@ -1,17 +1,17 @@
 import { parseLevel, move, isSolved, positionKey } from './engine.js';
 import { levels, packs } from './levels.js';
+import {parseSave,serializeSave,fileLimit,normalizeName} from './profile.js';
 
 const $ = id => document.getElementById(id);
 const storageKey = 'cratetrail.progress.v1';
-const tokenKey = 'cratetrail.api.session';
-const verifierKey = 'cratetrail.api.verifier';
+const tokenPrefix = 'cratetrail.guest.session.v1:';
 const dirs = {ArrowUp:'U',ArrowDown:'D',ArrowLeft:'L',ArrowRight:'R',w:'U',a:'L',s:'D',d:'R',W:'U',A:'L',S:'D',D:'R'};
 const delta = {U:[0,-1],D:[0,1],L:[-1,0],R:[1,0]};
 const dirName = {U:'up',D:'down',L:'left',R:'right'};
 const icons = ['◇','▣','◈','✳','◒','⬡','◆','□'];
 const byId = new Map(levels.map(l => [l.id,l]));
 const packLevels = new Map(packs.map(p => [p.id,levels.filter(l=>l.pack===p.id)]));
-const defaults = () => ({completed:{},daily:{},runs:{},active:{levelId:levels[0].id,date:null},settings:{theme:'dark',timer:true,motion:false}});
+const defaults = () => ({nickname:'',completed:{},daily:{},runs:{},active:{levelId:levels[0].id,date:null},settings:{theme:'dark',timer:true,motion:false}});
 const validDate = s => typeof s==='string' && /^\d{4}-\d{2}-\d{2}$/.test(s) && Number.isFinite(Date.parse(s+'T00:00:00Z')) && new Date(s+'T00:00:00Z').toISOString().slice(0,10)===s;
 const today = () => new Date().toISOString().slice(0,10);
 const keyOf = (id,date) => date ? 'daily:'+date+':'+id : id;
@@ -21,10 +21,12 @@ const dateLevel = date => {
 };
 const number = (value,max=Number.MAX_SAFE_INTEGER) => typeof value==='number' && Number.isFinite(value) && value>=0 && value<=max;
 const scoreValid = o => o && number(o.moves) && Number.isInteger(o.moves) && number(o.pushes) && Number.isInteger(o.pushes) && o.pushes<=o.moves && number(o.ms);
+let lastStored=null;
 function loadData() {
   const d=defaults();
   try {
-    const raw=JSON.parse(localStorage.getItem(storageKey)||'null');
+    lastStored=localStorage.getItem(storageKey);
+    const raw=JSON.parse(lastStored||'null');
     if (!raw || typeof raw!=='object') return d;
     for (const [id,val] of Object.entries(raw.completed||{})) if(byId.has(id)&&scoreValid(val)) d.completed[id]=val;
     for (const [date,val] of Object.entries(raw.daily||{})) if(validDate(date)&&scoreValid(val)&&byId.has(val.levelId)&&dateLevel(date).id===val.levelId) d.daily[date]=val;
@@ -36,6 +38,7 @@ function loadData() {
       }
       d.runs[key]={route:val.route,ms:val.ms,revision:typeof val.revision==='string'?val.revision:null};
     }
+    try {d.nickname=normalizeName(raw.nickname||'');} catch {}
     const a=raw.active;
     if(a&&byId.has(a.levelId)&&(!a.date||(validDate(a.date)&&dateLevel(a.date).id===a.levelId))) d.active={levelId:a.levelId,date:a.date||null};
     if(raw.settings?.theme==='light') d.settings.theme='light';
@@ -48,7 +51,7 @@ let data = loadData(), storageWarned=false, level, date=null, state, route=[], h
 let tileNodes=new Map(), hintTarget=null, pointer=null, toastTimeout=null, focusBefore=null;
 const modalOpen=()=>!!document.querySelector("dialog[open]");
 const isPaused=()=>$("pause-dialog").open;
-let session={user:null, token:null, connected:false, error:null}, leaderboardEpoch=0, authEpoch=0, submittedKey=null;
+let session={user:null, token:null, connected:false, error:null}, leaderboardEpoch=0, submittedKey=null;
 let rankedAttempt=null, rankedPending=false, rankedEpoch=0, scorePending=false;
 let apiOrigin=null;
 try {
@@ -58,13 +61,23 @@ try {
     if((u.protocol==='https:'||(u.protocol==='http:'&&['localhost','127.0.0.1'].includes(u.hostname))) && !u.username && !u.password && !u.search && !u.hash && u.pathname==='/') apiOrigin=u.origin;
   }
 } catch {}
+const tokenKey=tokenPrefix+(apiOrigin||'local'), restoreKey=tokenKey+':restore';
+let restoreBusy=false;
 function notify(text) {
   $('toast').textContent=text; $('toast').hidden=false; clearTimeout(toastTimeout);
   toastTimeout=setTimeout(()=>{$('toast').hidden=true;},4200);
 }
 function writeData() {
-  try { localStorage.setItem(storageKey,JSON.stringify(data)); }
-  catch { if(!storageWarned){storageWarned=true;notify('This browser cannot save progress. You can still play in this tab.');} }
+  try {
+    if(localStorage.getItem(storageKey)!==lastStored){
+      $('local-note').textContent='Newer save in another tab. Reload here or export this trail.';
+      return false;
+    }
+    const serialized=JSON.stringify(data);
+    if(lastStored!==serialized){localStorage.setItem(storageKey,serialized);lastStored=serialized;}
+    return true;
+  }catch{if(!storageWarned){storageWarned=true;notify('This browser cannot save progress. You can still play in this tab.');}
+    $('local-note').textContent='This tab only · export your trail to keep it';return false;}
 }
 function timeMs() { return elapsed+(startedAt===null?0:Math.max(0,performance.now()-startedAt)); }
 function timeText(ms) { const s=Math.floor(ms/1000);return Math.floor(s/60)+':'+String(s%60).padStart(2,'0'); }
@@ -95,6 +108,141 @@ function replay(lvl, moves) {
   }
   return {state:s,history:hist,route:accepted};
 }
+// Profile transfer does not call the network. Only the explicitly private key flow below does.
+let preview=null, privateKey=null, previewGeneration=0;
+function status(text){$('profile-status').textContent=text;}
+function clearPreview(){previewGeneration++;preview=null;privateKey=null;$('save-preview').hidden=true;$('transfer-confirm').hidden=true;}
+function downloadJson(text,name){
+ const url=URL.createObjectURL(new Blob([text],{type:'application/json'}));const a=document.createElement('a');
+ a.href=url;a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),30000);
+}
+$('account-btn').addEventListener('click',()=>{clearPreview();$('guest-name').value=data.nickname;status(readPendingRestore()?'A ranking transfer is pending. Open the private transfer section to retry.':'');$('transfer-panel').open=false;updateOnline();openDialog($('profile-dialog'));});
+$('profile-close').addEventListener('click',()=>closeDialog($('profile-dialog')));
+$('profile-dialog').addEventListener('close',clearPreview);
+$('name-form').addEventListener('submit',async e=>{
+ e.preventDefault();const b=e.submitter||$('name-form').querySelector('button');b.disabled=true;
+ try{const nickname=normalizeName($('guest-name').value);
+ if(session.user&&session.token){const r=await api('/api/guest/name',{auth:true,method:'POST',body:{nickname:nickname||'Guest'}});if(!guestUser(r.user))throw Error();session.user=r.user;}
+ data.nickname=nickname;const saved=writeData();updateOnline();$('guest-name').value=nickname;status(saved?'Player name saved.':'Name changed in this tab. Export your trail to keep it.');
+ }catch(error){status(error.message.startsWith('Use a name')||error.message.startsWith('Choose a name')?error.message:'Could not save the name. Your previous name is unchanged.');}
+ finally{b.disabled=false;}
+});
+$('save-export').addEventListener('click',async()=>{
+ const b=$('save-export');b.disabled=true;const gen=previewGeneration;
+ try{saveAttempt();status('Preparing your trail…');const text=await serializeSave(data);
+ if(gen===previewGeneration){downloadJson(text,'cratetrail-save.json');status('Trail exported. Import this file on another device.');}
+ }catch{if(gen===previewGeneration)status('Could not export your trail: check that saved routes use the current puzzles. No progress was changed.');}
+ finally{b.disabled=false;}
+});
+function chooseFile(button,input){$(button).addEventListener('click',()=>{$(input).value='';$(input).click();});}
+chooseFile('save-import','save-file');chooseFile('transfer-import','transfer-file');
+$('save-file').addEventListener('change',async e=>{
+ clearPreview();const file=e.target.files[0];if(!file)return;const gen=previewGeneration;
+ try{if(file.size>fileLimit)throw Error('File exceeds 6 MiB.');status('Checking saved routes…');
+ const expected=localStorage.getItem(storageKey),saved=await parseSave(await file.text());if(gen!==previewGeneration)return;
+ const l=byId.get(saved.active.levelId), attempt=saved.runs[keyOf(l.id,saved.active.date)];
+ preview={saved,expected};$('save-preview').hidden=false;
+ $('save-preview-title').textContent=(saved.nickname||'Guest')+' · '+l.title;
+ $('save-preview-copy').textContent=(saved.active.date?'Daily '+saved.active.date+' · ':'')+attempt.route.length+' moves · '+timeText(attempt.ms)+' · '+Object.keys(saved.completed).length+' trails cleared.';
+ status('Save checked. Nothing has changed yet.');
+ }catch{if(gen===previewGeneration)status('This save could not be imported. Check its size, format and puzzle revision. Your current trail is unchanged.');}
+});
+$('import-cancel').addEventListener('click',()=>{clearPreview();status('Import cancelled.');});
+function importTrail(restart){
+ if(!preview)return;const {saved,expected}=preview;
+ try{if(localStorage.getItem(storageKey)!==expected)throw Error();const key=keyOf(saved.active.levelId,saved.active.date);
+ const next=restart?{...saved,runs:{...saved.runs,[key]:{...saved.runs[key],route:'',ms:0}}}:saved;
+ // Commit the single complete record before changing the live game or ranked attempt.
+ const json=JSON.stringify(next);localStorage.setItem(storageKey,json);lastStored=json;data=next;
+ cancelRanked();stopClock();clearPreview();closeAll();applySettings();openLevel(byId.get(data.active.levelId),data.active.date,{saveOld:false});if(data.active.date)$('daily-date').value=data.active.date;
+ updateOnline();notify(restart?'Imported. Replaying this trail from the start.':'Trail restored. Continue from your saved position.');
+ }catch{clearPreview();status('Could not replace progress: storage changed or is unavailable. Reopen your save to try again.');}
+}
+$('import-continue').addEventListener('click',()=>importTrail(false));$('import-replay').addEventListener('click',()=>importTrail(true));
+$('transfer-export').addEventListener('click',async()=>{
+ const b=$('transfer-export');b.disabled=true;try{
+ const r=await api('/api/guest/recovery',{auth:true,method:'POST',body:{}});
+ if(typeof r.recoveryCode!=='string'||!r.recoveryCode||r.recoveryCode.length>256)throw Error();
+ downloadJson(JSON.stringify({format:'cratetrail-private-key',version:1,service:apiOrigin,recoveryCode:r.recoveryCode}),'cratetrail-PRIVATE-ranking-key.json');
+ status('Private key downloaded. Store it safely; any older key no longer works.');
+ }catch{status('Could not confirm the private key download. Create a new key when the service is available.');}finally{b.disabled=!session.user;}
+});
+$('transfer-file').addEventListener('change',async e=>{
+ clearPreview();const gen=previewGeneration,f=e.target.files[0];if(!f)return;
+ try{if(f.size>2048)throw Error();const r=JSON.parse(await f.text());if(gen!==previewGeneration)return;
+ if(r.format!=='cratetrail-private-key'||r.version!==1||r.service!==apiOrigin||typeof r.recoveryCode!=='string'||!r.recoveryCode||r.recoveryCode.length>256)throw Error();
+ privateKey=r.recoveryCode;$('transfer-confirm').hidden=false;status('Confirm below to move the ranking identity. Your puzzle progress will not change.');
+ }catch{if(gen===previewGeneration)status('Invalid private key file for this ranking service.');}
+});
+// A restore is one-use. Save a fresh, client-generated proof before sending
+// anything so an interrupted response or page reload cannot lose the identity.
+// This record is origin-scoped and is never part of a portable puzzle save.
+function readPendingRestore(){
+ try{
+  const p=JSON.parse(localStorage.getItem(restoreKey)||'null');
+  return p&&typeof p.recoveryCode==='string'&&p.recoveryCode&&p.recoveryCode.length<=256&&typeof p.replacementToken==='string'&&/^[A-Za-z0-9_-]{43}$/.test(p.replacementToken)?p:null;
+ }catch{return null;}
+}
+const randomProof=()=>btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32)))).replaceAll('+','-').replaceAll('/','_').replaceAll('=','');
+async function confirmReplacement(p,user){
+ if(!guestUser(user))throw Error('Invalid replacement identity');
+ const current=readPendingRestore();
+ if(!current||current.replacementToken!==p.replacementToken||current.recoveryCode!==p.recoveryCode)throw Error('Transfer changed');
+ acceptGuest({token:p.replacementToken,user}); // persist the verified bearer first
+ localStorage.removeItem(restoreKey);
+ cancelRanked();updateOnline();status('Ranking profile restored. This private key was used; create a new one for your next move.');notify('Ranking profile restored.');
+}
+async function pendingSession(p){
+ const r=await api('/api/session',{auth:p.replacementToken});
+ if(!guestUser(r?.user))throw Error('Invalid replacement identity');
+ return r.user;
+}
+async function recoverTransfer(p,retry){
+ try{await confirmReplacement(p,await pendingSession(p));return;}
+ catch{if(!retry){status('Ranking transfer pending. Retry in Guest profile.');return;}}
+ try{
+  const r=await api('/api/guest/restore',{method:'POST',body:p});
+  if(r?.token!==p.replacementToken)throw Error('Invalid replacement token');
+  await confirmReplacement(p,r.user);return;
+ }catch{
+  // A network failure may mean the transfer committed. Probe the *same*
+  // replacement token. If that also fails, keep the proof for later recovery.
+  try{await confirmReplacement(p,await pendingSession(p));return;}catch{}
+  status('Ranking transfer pending. Retry when the service is available. Your local trail is unchanged.');
+ }
+}
+async function transferOperation(action){
+ if(restoreBusy)return;
+ restoreBusy=true;updateOnline();
+ try{
+  if(!navigator.locks?.request)throw Error('no locks');
+  await navigator.locks.request(restoreKey,action);
+ }catch{status('Cannot safely complete this ranking transfer. Keep your private key and retry in a supported secure browser.');}
+ finally{restoreBusy=false;updateOnline();}
+}
+$('transfer-confirm').addEventListener('click',()=>{
+ if(!privateKey)return;const key=privateKey;clearPreview();void transferOperation(async()=>{
+  if(readPendingRestore()){status('A ranking transfer is pending. Retry it first.');return;}
+  const p={recoveryCode:key,replacementToken:randomProof()};
+  // Read-back proves storage is writable before sending the one-use code.
+  localStorage.setItem(restoreKey,JSON.stringify(p));if(readPendingRestore()?.replacementToken!==p.replacementToken)throw Error('Storage unavailable');
+  cancelRanked();session.user=null;session.token=null;updateOnline();status('Moving ranking identity…');
+  await recoverTransfer(p,true);
+ });
+});
+$('transfer-retry').addEventListener('click',()=>void transferOperation(async()=>{
+ const p=readPendingRestore();if(p){status('Checking pending transfer…');await recoverTransfer(p,true);}
+}));
+$('transfer-abandon-consent').addEventListener('change',updateOnline);
+$('transfer-abandon').addEventListener('click',()=>void transferOperation(async()=>{
+ if(!$('transfer-abandon-consent').checked)return;
+ const p=readPendingRestore();if(!p)return;
+ // Check once more in case confirmation was lost. Never discard a proven active bearer.
+ try{await confirmReplacement(p,await pendingSession(p));return;}catch(e){
+  if(e.status!==401){status('Cannot verify that it is safe to discard. Retry when online.');return;}
+ }
+ localStorage.removeItem(restoreKey);$('transfer-abandon-consent').checked=false;await checkSession();status('Unconfirmed transfer cleared. Your local puzzle progress is unchanged.');
+}));
 function packFor(l=level) { return packs.find(p=>p.id===l.pack); }
 function normalAvailable(l) {
   const list=packLevels.get(l.pack)||[], index=list.findIndex(x=>x.id===l.id);
@@ -209,14 +357,15 @@ function scoreBetter(old,now) {
   return !old||now.pushes<old.pushes||(now.pushes===old.pushes&&now.moves<old.moves)||(now.pushes===old.pushes&&now.moves===old.moves&&now.ms<old.ms);
 }
 function recordWin() {
+  const previous=date?data.daily[date]:data.completed[level.id];
   const now={moves:state.moves,pushes:state.pushes,ms:Math.round(timeMs())};
   if(date){
     if(scoreBetter(data.daily[date],now))data.daily[date]={...now,levelId:level.id};
   }else if(scoreBetter(data.completed[level.id],now))data.completed[level.id]=now;
-  writeData();renderCollections();
+  $('victory-copy').textContent=!previous?'First clear on this trail. Your local best is saved.':scoreBetter(previous,now)?'New local best! Previous: '+previous.pushes+' pushes · '+previous.moves+' moves · '+timeText(previous.ms)+'.':'Trail cleared again. Your earlier local best is kept.';
+  writeData();renderCollections();renderHeader();
 }
 function showVictory() {
-  $('victory-copy').textContent=date?'Daily trail complete. Your local result is saved.':'Every crate found its place. Your next trail is waiting.';
   const stats=$('victory-stats');stats.replaceChildren();
   for(const [i,label,value] of [[0,'Moves',state.moves],[1,'Pushes',state.pushes],[2,'Time',timeText(timeMs())]]){
     if(i)stats.append(document.createTextNode(' · '));
@@ -318,72 +467,67 @@ async function api(path,{method='GET',body,auth=false}={}) {
   if(!apiOrigin)throw Error('Service unavailable');
   const headers={'Accept':'application/json'};
   if(body!==undefined)headers['Content-Type']='application/json';
-  if(auth&&session.token)headers.Authorization='Bearer '+session.token;
+  const bearer=typeof auth==='string'?auth:auth?session.token:null;if(bearer)headers.Authorization='Bearer '+bearer;
   const controller=new AbortController(), deadline=setTimeout(()=>controller.abort(),12000);
   try{
-    const res=await fetch(apiOrigin+path,{method,headers,body:body===undefined?undefined:JSON.stringify(body),credentials:'omit',cache:'no-store',referrerPolicy:'no-referrer',signal:controller.signal});
+    const res=await fetch(apiOrigin+path,{method,headers,body:body===undefined?undefined:JSON.stringify(body),credentials:'omit',redirect:'error',cache:'no-store',referrerPolicy:'no-referrer',signal:controller.signal});
     if(!res.ok){const e=Error('Request failed');e.status=res.status;throw e;}
     return await res.json();
   }finally{clearTimeout(deadline);}
 }
-function getSessionStorage(k){try{return sessionStorage.getItem(k);}catch{return null;}}
-function putSessionStorage(k,v){try{sessionStorage.setItem(k,v);return true;}catch{return false;}}
-function removeSessionStorage(k){try{sessionStorage.removeItem(k);}catch{}}
-function base64url(bytes){return btoa(String.fromCharCode(...bytes)).replaceAll('+','-').replaceAll('/','_').replaceAll('=','');}
-function safeLogin(v){return typeof v==='string'&&/^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,38})$/.test(v)?v:null;}
+// Store only the guest bearer here; portable puzzle saves never include it.
+function currentToken(){try{return localStorage.getItem(tokenKey);}catch{return null;}}
+function setToken(token){if(token)localStorage.setItem(tokenKey,token);else localStorage.removeItem(tokenKey);}
+function retireRejectedToken(token){
+ // The request may predate a successful transfer in another tab.
+ if(currentToken()===token)setToken(null);
+ if(session.token===token){session.token=null;session.user=null;}
+}
+function displayName(v){try{return typeof v==='string'&&normalizeName(v)===v&&!!v;}catch{return false;}}
+function guestUser(u){return u?.kind==='guest'&&typeof u.id==='string'&&!!u.id&&displayName(u.login);}
+function acceptGuest(r){
+ if(!guestUser(r?.user)||typeof r.token!=='string'||!r.token||r.token.length>1000)throw Error('Invalid guest response');
+ setToken(r.token);session={token:r.token,user:r.user,connected:true,error:null};updateOnline();
+}
 function updateOnline(){
-  const account=$('account-btn'), rankSign=$('ranking-signin-btn');
-  $('account-status').textContent=session.user?'@'+session.user.login:apiOrigin?(session.error?'Guest · service unavailable':'Guest mode'):'Playing locally';
-  account.textContent=session.user?'Sign out':'Sign in with GitHub';
-  account.setAttribute('aria-label',session.user?'Sign out of CrateTrail':'Sign in with GitHub');
-  account.disabled=!apiOrigin;
-  rankSign.hidden=!!session.user||!apiOrigin;
-  $('ranked-start-panel').hidden=!session.user||!session.token||!apiOrigin||typeof level?.revision!=='string';
-  $('delete-scores-btn').hidden=!session.user||!session.token;
-  updateScoreButton();refreshRankBanner();
+ $('account-status').textContent=(data.nickname||'Guest')+' · practice';
+ const pending=!!readPendingRestore();
+ $('ranked-start-panel').hidden=!apiOrigin||typeof level?.revision!=='string'||!session.connected||pending||restoreBusy;
+ $('delete-scores-btn').hidden=!session.user||!session.token||pending||restoreBusy;
+ $('public-name').textContent=session.user?.login||data.nickname||'Guest';
+ $('transfer-panel').hidden=!apiOrigin;$('transfer-export').disabled=!session.user||!session.token||pending||restoreBusy;
+ $('transfer-import').disabled=pending||restoreBusy;$('transfer-confirm').disabled=pending||restoreBusy;
+ $('transfer-pending').hidden=!pending;$('transfer-retry').disabled=restoreBusy;$('transfer-abandon').disabled=restoreBusy||!$('transfer-abandon-consent').checked;
+ updateScoreButton();refreshRankBanner();
 }
-async function beginSignIn(){
-  if(!apiOrigin){notify('Global accounts are not configured. Guest play works without signing in.');return;}
-  if(!globalThis.crypto?.subtle){notify('GitHub sign-in needs a secure HTTPS page.');return;}
-  try{
-    const verifier=base64url(crypto.getRandomValues(new Uint8Array(32)));
-    if(!putSessionStorage(verifierKey,verifier))throw Error('storage');
-    const challenge=base64url(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(verifier))));
-    stopClock();saveAttempt();
-    location.assign(apiOrigin+'/auth/github?challenge='+encodeURIComponent(challenge));
-  }catch{notify('Could not start sign-in. Allow browser session storage and try again.');}
-}
-async function signOut(){
-  if(!session.token)return;
-  const call=api('/api/logout',{method:'POST',auth:true});
-  cancelRanked();session.token=null;session.user=null;removeSessionStorage(tokenKey);updateOnline();
-  try{await call;}catch{notify('The service could not confirm remote sign-out. Local access was cleared.');}
+let initializing;
+async function checkSession(){
+ const token=currentToken();
+ if(!apiOrigin||readPendingRestore()||!token){session.token=null;session.user=null;updateOnline();return;}
+ if(token!==session.token){session.token=null;session.user=null;cancelRanked();}
+ updateOnline();
+ try{const r=await api('/api/session',{auth:token});if(!guestUser(r.user))throw Error('Invalid guest');
+ if(token===currentToken()&&!readPendingRestore())session={token,user:r.user,connected:true,error:null};
+ }catch(e){if(e.status===401)retireRejectedToken(token);}
+ updateOnline();
 }
 async function initOnline(){
-  const hash=new URLSearchParams(location.hash.slice(1)), ticket=hash.get('signin'), authError=hash.get('auth_error');
-  if(ticket||authError){history.replaceState(null,'',location.pathname+location.search);}
-  updateOnline();if(!apiOrigin)return;
-  const epoch=++authEpoch;
-  try{
-    if(ticket){
-      const verifier=getSessionStorage(verifierKey);removeSessionStorage(verifierKey);
-      if(!verifier||!(/^[A-Za-z0-9_-]{20,200}$/).test(ticket))throw Error('invalid ticket');
-      const response=await api('/api/session/exchange',{method:'POST',body:{ticket,verifier}});
-      if(typeof response.token!=='string'||response.token.length>1000||!safeLogin(response.user?.login))throw Error('invalid response');
-      if(!putSessionStorage(tokenKey,response.token))throw Error('storage unavailable');
-      session.token=response.token;session.user={login:response.user.login};notify('Signed in to CrateTrail.');
-    }else{
-      if(authError){removeSessionStorage(verifierKey);notify('GitHub sign-in was not completed.');}
-      const existing=getSessionStorage(tokenKey);
-      if(existing){
-        session.token=existing;const response=await api('/api/session',{auth:true});
-        if(!safeLogin(response.user?.login))throw Error('invalid session');
-        session.user={login:response.user.login};
-      }
-    }
-    session.connected=true;session.error=null;
-  }catch(e){session.error=true;session.user=null;session.token=null;removeSessionStorage(tokenKey);if(ticket)notify('Sign-in could not be completed. Try again.');}
-  if(epoch===authEpoch)updateOnline();
+ if(!apiOrigin){updateOnline();return;}
+ if(readPendingRestore()){
+  // Reload only checks whether the user's previously authorized transfer
+  // already committed; a new consuming retry requires the explicit button.
+  await transferOperation(async()=>{const p=readPendingRestore();if(p)await recoverTransfer(p,false);else await checkSession();});
+ }else await checkSession();
+}
+async function ensureGuest(){
+ await initializing;
+ if(readPendingRestore()||restoreBusy)throw Error('A ranking transfer is pending.');
+ if(currentToken()!==session.token)await checkSession();
+ if(readPendingRestore()||restoreBusy)throw Error('A ranking transfer is pending.');
+ if(session.token&&session.user)return;
+ if(currentToken())throw Error('Saved identity could not be verified. Retry before starting a ranked run.');
+ // Called only after explicit consent to rankings. Playing itself does not use the API.
+ acceptGuest(await api('/api/guest',{method:'POST',body:data.nickname?{nickname:data.nickname}:{}}));
 }
 function refreshRankBanner(){
   const banner=$('rank-banner');
@@ -396,11 +540,13 @@ function cancelRanked(message){
   updateScoreButton();if(message)notify(message);
 }
 async function startRankedRun(restarting=false){
-  if(!apiOrigin||!session.user||!session.token||!level.revision||rankedPending)return;
-  const l=level, runDate=date, capturedToken=session.token, epoch=++rankedEpoch;
+  if(!apiOrigin||!level.revision||rankedPending)return;
+  const l=level, runDate=date, epoch=++rankedEpoch;
   rankedAttempt=null;rankedPending=true;stopClock();refreshRankBanner();
   $('ranked-start-btn').disabled=true;
   try{
+    await ensureGuest();if(epoch!==rankedEpoch||(!restarting&&!$('leaderboard-dialog').open))return;
+    const capturedToken=session.token;
     const r=await api('/api/attempts/start',{method:'POST',auth:true,body:{levelId:l.id,revision:l.revision}});
     if(typeof r.attemptId!=='string'||r.attemptId.length>200||!Number.isSafeInteger(r.startedAt)||!Number.isSafeInteger(r.expiresAt)||r.expiresAt<=r.startedAt)throw Error('invalid attempt');
     if(epoch!==rankedEpoch||level.id!==l.id||runDate!==date||capturedToken!==session.token||(!restarting&&!$('leaderboard-dialog').open))return;
@@ -417,7 +563,7 @@ async function startRankedRun(restarting=false){
   }
 }
 function resultValid(r){
-  return r&&safeLogin(r.login)&&Number.isSafeInteger(r.moves)&&r.moves>=0&&Number.isSafeInteger(r.pushes)&&r.pushes>=0&&r.pushes<=r.moves&&Number.isSafeInteger(r.elapsedMs)&&r.elapsedMs>=0;
+  return r&&displayName(r.login)&&Number.isSafeInteger(r.moves)&&r.moves>=0&&Number.isSafeInteger(r.pushes)&&r.pushes>=0&&r.pushes<=r.moves&&Number.isSafeInteger(r.elapsedMs)&&r.elapsedMs>=0;
 }
 function globalTime(ms){const x=Math.max(0,Math.floor(ms/1000));return Math.floor(x/60)+':'+String(x%60).padStart(2,'0')+'.'+String(Math.floor(ms%1000/10)).padStart(2,'0');}
 // Completion dates come from accepted server submissions, never the local timer.
@@ -456,7 +602,7 @@ async function submitScore(){
       submittedKey=scoreKey;
       status.textContent='Verified online time: '+globalTime(r.result.elapsedMs)+'. '+r.result.pushes+' pushes, '+r.result.moves+' moves.'+(r.improved?' New personal best.':'');
     }
-  }catch(e){if(rankedAttempt===attempt)status.textContent=e.status===401?'Sign in again for a new ranked run. Your local result is safe.':'Could not submit this ranked replay. You may retry while the attempt is still valid. Your local result is safe.';}
+  }catch(e){if(rankedAttempt===attempt)status.textContent=e.status===401?'Your ranking session expired. Your local result is safe.':'Could not submit this ranked replay. You may retry while the attempt is still valid. Your local result is safe.';}
   if(rankedAttempt===attempt){scorePending=false;updateScoreButton();refreshRankBanner();}
 }
 async function openRankings(){
@@ -466,24 +612,43 @@ async function openRankings(){
   $('leaderboard-scope').textContent=level.title+(date?' · Rankings compare this puzzle, not the daily date.':'');
   const stateEl=$('leaderboard-state'), table=$('rank-table'), first=$('ranked-first');
   table.hidden=true;first.hidden=true;$('rank-rows').replaceChildren();stateEl.hidden=false;
-  updateOnline();
+  const pb=date?data.daily[date]:data.completed[level.id];
+  $('personal-score').textContent=pb?'Local best run: '+pb.pushes+' pushes · '+pb.moves+' moves · '+timeText(pb.ms):'Local best: finish this trail to set one.';
+  $('global-board').hidden=true;$('my-rank').hidden=true;
+  updateOnline();$('ranked-start-panel').hidden=true;
   if(!apiOrigin||!level.revision){stateEl.textContent='Global rankings are not connected yet. You can play and save local progress without an account.';return;}
   stateEl.textContent='Fetching verified rankings…';
   const l=level,epoch=++leaderboardEpoch;
   try{
-    const r=await api('/api/leaderboard?levelId='+encodeURIComponent(l.id)+'&revision='+encodeURIComponent(l.revision)+'&category='+encodeURIComponent(category));
+    await initializing;
+    const url='/api/leaderboard?levelId='+encodeURIComponent(l.id)+'&revision='+encodeURIComponent(l.revision)+'&category='+encodeURIComponent(category);
+    if(currentToken()!==session.token&&!readPendingRestore())await checkSession();
+    const requestedToken=session.token;
+    let r;try{r=await api(url,{auth:requestedToken});}catch(e){
+      if(e.status!==401||!requestedToken)throw e;
+      retireRejectedToken(requestedToken);
+      if(currentToken()&&!readPendingRestore())await checkSession();
+      r=await api(url,{auth:session.token});
+    }
+
     if(epoch!==leaderboardEpoch||!dlg.open||level.id!==l.id)return;
     if(r.levelId!==l.id||r.revision!==l.revision||r.category!==category||!Array.isArray(r.entries))throw Error('invalid board');
+    session.connected=true;updateOnline();$('global-board').hidden=false;
+    if(Number.isSafeInteger(r.totalPlayers)&&r.totalPlayers>=0){
+      const pos=r.myEntry?.rank;
+      $('my-rank').textContent=Number.isSafeInteger(pos)&&pos>0&&pos<=r.totalPlayers?'Your rank: #'+pos+' of '+r.totalPlayers+' players':r.totalPlayers+' ranked player'+(r.totalPlayers===1?'':'s')+' · No personal rank yet.';
+      $('my-rank').hidden=false;
+    }
     if(resultValid(r.firstSolver)){
-      first.textContent='First verified submission: @'+r.firstSolver.login+' · '+globalTime(r.firstSolver.elapsedMs);
+      first.textContent='First verified submission: '+r.firstSolver.login+' · '+globalTime(r.firstSolver.elapsedMs);
       first.append(completionDate(r.firstSolver.completedAt));
       first.hidden=false;
     }
     const rows=r.entries.slice(0,100).filter(e=>resultValid(e)&&Number.isSafeInteger(e.rank)&&e.rank>=1);
     if(!rows.length){stateEl.textContent='No verified scores yet for this puzzle.';return;}
-    for(const e of rows){const tr=document.createElement('tr');for(const text of [e.rank,'@'+e.login,globalTime(e.elapsedMs),e.pushes,e.moves]){const td=document.createElement('td');td.textContent=text;tr.append(td);}tr.cells[1].append(completionDate(e.completedAt));$('rank-rows').append(tr);}
+    for(const e of rows){const tr=document.createElement('tr');for(const text of [e.rank,e.login,globalTime(e.elapsedMs),e.pushes,e.moves]){const td=document.createElement('td');td.textContent=text;tr.append(td);}tr.cells[1].append(completionDate(e.completedAt));$('rank-rows').append(tr);}
     stateEl.hidden=true;table.hidden=false;
-  }catch{if(epoch===leaderboardEpoch&&dlg.open)stateEl.textContent='Could not fetch global rankings. Try again when the service is available.';}
+  }catch{if(epoch===leaderboardEpoch&&dlg.open){session.connected=false;updateOnline();stateEl.textContent='Global rankings are offline. Your local trail is still available.';}}
 }
 
 $('undo-btn').addEventListener('click',undo);$('restart-btn').addEventListener('click',restart);
@@ -509,13 +674,12 @@ $('delete-scores-confirm').addEventListener('click',async()=>{
 });
 $('reset-progress-btn').addEventListener('click',()=>{closeDialog($('settings-dialog'));openDialog($('reset-dialog'));});
 $('reset-cancel-btn').addEventListener('click',()=>closeDialog($('reset-dialog')));
-$('reset-confirm-btn').addEventListener('click',()=>{closeAll();stopClock();const settings=data.settings;data=defaults();data.settings=settings;openLevel(levels[0],null,{saveOld:false,reset:true});notify('Local puzzle progress reset.');});
+$('reset-confirm-btn').addEventListener('click',()=>{closeAll();stopClock();const {settings,nickname}=data;data=defaults();Object.assign(data,{settings,nickname});openLevel(levels[0],null,{saveOld:false,reset:true});notify('Local puzzle progress reset.');});
 $('prev-level-btn').addEventListener('click',()=>{const l=getNeighbor(-1);if(l)openLevel(l);});
 $('next-level-btn').addEventListener('click',()=>{const l=getNeighbor(1);if(l&&normalAvailable(l))openLevel(l);});
 $('next-btn').addEventListener('click',()=>{const next=getNeighbor(1);closeDialog($('victory-dialog'));if(next&&normalAvailable(next))openLevel(next);else openPicker();});
 $('replay-btn').addEventListener('click',restart);$('victory-close').addEventListener('click',()=>closeDialog($('victory-dialog')));
-$('account-btn').addEventListener('click',()=>session.user?signOut():beginSignIn());
-$('ranking-signin-btn').addEventListener('click',beginSignIn);$('leaderboard-btn').addEventListener('click',openRankings);
+$('leaderboard-btn').addEventListener('click',openRankings);
 $('leaderboard-close').addEventListener('click',()=>closeDialog($('leaderboard-dialog')));$('leaderboard-dialog').addEventListener('close',()=>leaderboardEpoch++);
 $('submit-score-btn').addEventListener('click',submitScore);
 $('rank-category').addEventListener('change',openRankings);
@@ -545,9 +709,14 @@ board.addEventListener('pointerup',e=>{
 });
 board.addEventListener('pointercancel',()=>pointer=null);board.addEventListener('lostpointercapture',()=>pointer=null);
 document.addEventListener('visibilitychange',()=>{if(document.hidden){stopClock();saveAttempt();}else resumeClock();});
+window.addEventListener('storage',e=>{
+ if(e.key!==tokenKey&&e.key!==restoreKey)return;
+ cancelRanked();session.token=null;session.user=null;
+ updateOnline();if(!readPendingRestore()&&!restoreBusy)void checkSession();
+});
 window.addEventListener('pagehide',()=>{stopClock();saveAttempt();});
 setInterval(()=>{if(state)$('elapsed').textContent=timeText(timeMs());},250);
 applySettings();
 const starting=byId.get(data.active.levelId)||levels[0];
 openLevel(starting,data.active.date,{saveOld:false});
-initOnline();
+initializing=initOnline();

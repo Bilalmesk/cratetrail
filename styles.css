@@ -252,3 +252,15 @@ kbd { font:600 10px/1.4 ui-monospace,monospace; background:var(--panel-2); borde
 .rank-category { width:100%;margin-bottom:13px; }
 #ranked-start-panel { border-top:1px solid var(--line);margin-top:16px;padding-top:5px; }
 @media(max-width:480px){.rank-table{font-size:11px}.rank-table th,.rank-table td{padding:7px 3px}.rank-table th{font-size:9px}.rank-banner{font-size:10px}}
+
+/* Passport keeps backup actions distinct from the optional, private ranking transfer. */
+.passport-section { margin-block: 1.1rem; padding-block-start: .9rem; border-top: 1px solid var(--line); }
+.passport-section h3,.passport-section p { margin: .4rem 0 .8rem; }
+.passport-section p { color: var(--muted); line-height: 1.5; font-size: .92rem; }
+.passport-section summary { cursor: pointer; font-weight: 700; }
+.passport-row,.passport-actions { display:flex; align-items:center; gap:.55rem; flex-wrap:wrap; }
+.passport-row input { flex: 1 1 7rem; min-width: 0; padding:.65rem; font:inherit; color:inherit; border:1px solid var(--line); border-radius:.65rem; background:var(--panel-2); }
+#save-preview { border-inline-start:3px solid var(--accent); margin-top:1rem; padding-inline-start:.8rem; }
+#profile-dialog { max-height:85dvh; overflow:auto; }
+#account-status,.rank-table td:nth-child(2) { overflow-wrap:anywhere; unicode-bidi:plaintext; }
+.abandon-warning { display:flex; align-items:flex-start; gap:.5rem; margin-top:.8rem; color:var(--muted); font-size:.85rem; }

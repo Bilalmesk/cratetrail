@@ -6,6 +6,8 @@ const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
 const SESSION_MS = 12 * HOUR;
+const GUEST_SESSION_MS = 365 * DAY;
+const GUEST_RESTORE_RETRY_MS = 10 * MINUTE;
 const ATTEMPT_MS = 4 * HOUR;
 const RETRY_MS = DAY;
 const MAX_MOVES = 4096;
@@ -40,12 +42,14 @@ function config(env) {
   const page = readyUrl(env.FRONTEND_URL);
   const api = readyUrl(env.API_ORIGIN);
   if (api.pathname !== '/' || (page.pathname === '/') || !page.pathname.endsWith('/') ||
-      typeof env.GITHUB_CLIENT_ID !== 'string' || !/^[A-Za-z0-9_.-]{4,128}$/.test(env.GITHUB_CLIENT_ID) ||
-      typeof env.GITHUB_CLIENT_SECRET !== 'string' || env.GITHUB_CLIENT_SECRET.length < 16 ||
       typeof env.RATE_KEY !== 'string' || env.RATE_KEY.length < 32 || !env.DB) {
     fail(503, 'not_configured');
   }
   return { page, api, origin: page.origin, callback: new URL('/auth/callback', api).href };
+}
+function requireOAuth(env) {
+  if(typeof env.GITHUB_CLIENT_ID!=='string'||!/^[A-Za-z0-9_.-]{4,128}$/.test(env.GITHUB_CLIENT_ID)||
+     typeof env.GITHUB_CLIENT_SECRET!=='string'||env.GITHUB_CLIENT_SECRET.length<16) fail(503,'github_not_configured');
 }
 function headers(origin) {
   const h = new Headers({
@@ -94,7 +98,7 @@ async function bodyText(message, max=MAX_BODY) {
     fail(400,'invalid_body');
   } finally { reader.releaseLock(); }
 }
-async function requestJson(request, keys, max=MAX_BODY) {
+async function requestJson(request, keys, max=MAX_BODY, optional=[]) {
   if (!/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(request.headers.get('Content-Type')||'')) {
     fail(415,'json_required');
   }
@@ -102,7 +106,7 @@ async function requestJson(request, keys, max=MAX_BODY) {
   try { body=JSON.parse(await bodyText(request,max)); }
   catch(e) { if(e instanceof HttpError) throw e; fail(400,'invalid_json'); }
   if (!body || Object.getPrototypeOf(body)!==Object.prototype ||
-      Object.keys(body).length!==keys.length || keys.some(k=>!Object.hasOwn(body,k))) fail(400,'invalid_fields');
+      Object.keys(body).some(k=>!keys.includes(k)&&!optional.includes(k)) || keys.some(k=>!Object.hasOwn(body,k))) fail(400,'invalid_fields');
   return body;
 }
 function query(url, required, optional=[]) {
@@ -252,9 +256,82 @@ async function session(request,env) {
   const token=request.headers.get('Authorization')?.match(/^Bearer ([A-Za-z0-9_-]{43})$/)?.[1];
   if(!token) fail(401,'sign_in_required');
   const tokenHash=await hash(token);
-  const row=await first(env,'SELECT github_id,login,expires_at FROM sessions WHERE token_hash=? AND expires_at>?',tokenHash,Date.now());
+  const row=await first(env,`SELECT s.github_id,s.login,s.expires_at,g.public_id
+    FROM sessions s LEFT JOIN guest_profiles g ON g.id=-s.github_id
+    WHERE s.token_hash=? AND s.expires_at>?`,tokenHash,Date.now());
   if(!row) fail(401,'sign_in_required');
   return {...row,tokenHash};
+}
+const guestUser=row=>({id:row.public_id,login:row.login,kind:'guest'});
+function guestName(nickname) {
+  if(nickname===undefined) return 'Guest';
+  if(typeof nickname!=='string') fail(400,'invalid_nickname');
+  const name=nickname.normalize('NFC').trim();
+  if(!name) return 'Guest';
+  if([...name].length>32 || /[<>\p{Cc}\p{Cs}\p{Zl}\p{Zp}\p{Bidi_Control}]/u.test(name) ||
+     !/[\p{L}\p{N}\p{S}]/u.test(name)) fail(400,'invalid_nickname');
+  return name;
+}
+const guestSessionPayload=(row,token)=>({token,expiresAt:row.expires_at,user:guestUser(row)});
+async function createGuest(request,ctx,env) {
+  const {nickname}=await requestJson(request,[],512,['nickname']), login=guestName(nickname);
+  await authRate(request,env,'guest-create',8);
+  const token=randomToken();
+  const row=await first(env,`INSERT INTO guest_profiles(public_id,login,token_hash,expires_at) VALUES(?,?,?,${NOW}+?)
+    RETURNING public_id,login,expires_at`,crypto.randomUUID(),login,await hash(token),GUEST_SESSION_MS);
+  return json(guestSessionPayload(row,token),201,ctx.origin);
+}
+async function guestSession(request,env) {
+  const user=await session(request,env);
+  if(!user.public_id) fail(403,'guest_required');
+  return user;
+}
+const signedGuest=`token_hash=? AND EXISTS (SELECT 1 FROM sessions s
+  WHERE s.token_hash=guest_profiles.token_hash AND s.github_id=-guest_profiles.id AND s.expires_at>${NOW})`;
+async function renameGuest(request,ctx,env) {
+  const user=await guestSession(request,env);
+  const name=guestName((await requestJson(request,['nickname'],512)).nickname);
+  await ratePair(env,'guest-name',String(user.github_id),10,300);
+  const row=await first(env,`UPDATE guest_profiles SET login=? WHERE ${signedGuest} RETURNING public_id,login`,name,user.tokenHash);
+  if(!row) fail(401,'sign_in_required');
+  return json({user:guestUser(row)},200,ctx.origin);
+}
+// Domain-separate recovery authority from sessions; neither can substitute for the other.
+const recoveryHash=code=>hash('cratetrail-recovery-v1:'+code);
+async function issueRecovery(request,ctx,env) {
+  const user=await guestSession(request,env);
+  await requestJson(request,[],128);
+  await ratePair(env,'guest-recovery',String(user.github_id),12,300);
+  const recoveryCode=randomToken();
+  const row=await first(env,`UPDATE guest_profiles SET recovery_hash=?,recovery_used_hash=NULL,recovery_retry_until=NULL
+    WHERE ${signedGuest} RETURNING id`,
+    await recoveryHash(recoveryCode),user.tokenHash);
+  if(!row) fail(401,'sign_in_required');
+  return json({recoveryCode},200,ctx.origin);
+}
+async function restoreGuest(request,ctx,env) {
+  const {recoveryCode,replacementToken}=await requestJson(request,['recoveryCode','replacementToken'],256);
+  if(!validToken(recoveryCode)||!validToken(replacementToken)||recoveryCode===replacementToken) fail(400,'invalid_recovery');
+  await authRate(request,env,'guest-restore',12);
+  // The receiver creates and durably retains its own fresh random bearer
+  // before sending. That bearer doubles as the private retry proof, so
+  // even a lost response cannot strand a successfully transferred guest.
+  const tokenHash=await hash(replacementToken), usedHash=await recoveryHash(recoveryCode);
+  // Consuming the code, revoking the prior bearer, and issuing the replacement
+  // share one SQLite write transaction (see guest_restore trigger).
+  let row=await first(env,`UPDATE guest_profiles SET token_hash=?,expires_at=${NOW}+?,
+      recovery_hash=NULL,recovery_used_hash=?,recovery_retry_until=${NOW}+?
+    WHERE recovery_hash=? AND NOT EXISTS(SELECT 1 FROM guest_profiles existing WHERE existing.token_hash=?)
+      AND NOT EXISTS(SELECT 1 FROM sessions WHERE token_hash=?)
+    RETURNING public_id,login,expires_at`,tokenHash,GUEST_SESSION_MS,usedHash,GUEST_RESTORE_RETRY_MS,
+    usedHash,tokenHash,tokenHash);
+  // A consumed code has no power by itself. Only the same receiver's
+  // still-active private bearer, within the receipt lifetime, can retry.
+  // Neither retries nor late session checks rotate or extend the session.
+  if(!row) row=await first(env,`SELECT public_id,login,expires_at FROM guest_profiles
+    WHERE ${signedGuest} AND recovery_used_hash=? AND recovery_retry_until>${NOW}`,tokenHash,usedHash);
+  if(!row) fail(401,'invalid_recovery');
+  return json(guestSessionPayload(row,replacementToken),200,ctx.origin);
 }
 const publicScore=row=>({login:row.login,moves:row.moves,pushes:row.pushes,elapsedMs:row.elapsed_ms,completedAt:row.completed_at});
 const resultFor=row=>({result:publicScore(row),best:{login:row.login,moves:row.best_moves,pushes:row.best_pushes,elapsedMs:row.best_elapsed_ms,completedAt:row.best_completed_at},improved:row.improved===1});
@@ -289,11 +366,11 @@ async function submit(request,ctx,env) {
   const verified=replay(level,moves);
   // Compare-and-set, server SQL time; trigger atomically updates all boards.
   await stmt(env,`UPDATE attempts SET completed_at=${NOW},elapsed_ms=${NOW}-started_at,expires_at=${NOW}+?,
-      sequence_hash=?,login=?,moves=?,pushes=?
+      sequence_hash=?,login=(SELECT login FROM sessions WHERE token_hash=?),moves=?,pushes=?
     WHERE attempt_hash=? AND github_id=? AND level_id=? AND revision=? AND completed_at IS NULL
       AND expires_at>${NOW} AND started_at<=${NOW}
       AND EXISTS(SELECT 1 FROM sessions WHERE token_hash=? AND github_id=? AND expires_at>${NOW})`,
-    RETRY_MS,sequenceHash,user.login,verified.moves,verified.pushes,attemptHash,user.github_id,levelId,revision,user.tokenHash,user.github_id).run();
+    RETRY_MS,sequenceHash,user.tokenHash,verified.moves,verified.pushes,attemptHash,user.github_id,levelId,revision,user.tokenHash,user.github_id).run();
   row=await attempt();
   if(!row||row.completed_at==null||row.expires_at<=Date.now()) fail(409,'attempt_not_accepted');
   if(row.sequence_hash!==sequenceHash) fail(409,'attempt_already_completed');
@@ -305,15 +382,37 @@ async function leaderboard(request,url,ctx,env) {
   getLevel(levelId,revision);
   if(!Object.hasOwn(ORDERINGS,category)) fail(400,'invalid_category');
   await publicRate(request,env);
-  // ORDERINGS is a closed enum; every other variable is bound.
-  const {results}=await stmt(env,`SELECT p.login,s.moves,s.pushes,s.elapsed_ms,s.completed_at
-    FROM best_scores s JOIN players p ON p.github_id=s.github_id
-    WHERE s.level_id=? AND s.revision=? AND s.category=? ORDER BY ${ORDERINGS[category]} LIMIT 50`,levelId,revision,category).all();
-  const firstSolver=await first(env,`SELECT p.login,s.moves,s.pushes,s.elapsed_ms,s.completed_at
-    FROM first_scores s JOIN players p ON p.github_id=s.github_id
-    WHERE s.level_id=? AND s.revision=? ORDER BY s.seq LIMIT 1`,levelId,revision);
-  return json({levelId,revision,category,entries:results.map((row,index)=>({rank:index+1,...publicScore(row)})),
-    firstSolver:firstSolver?publicScore(firstSolver):null},200,ctx.origin);
+  let user=null;
+  if(request.headers.has('Authorization')) {
+    if(!ctx.origin) fail(403,'origin_required');
+    user=await session(request,env);
+  }
+  const key=[levelId,revision,category];
+  const ordering=ORDERINGS[category];
+  const cols='p.login,s.moves,s.pushes,s.elapsed_ms,s.completed_at';
+  const from='FROM best_scores s JOIN players p ON p.github_id=s.github_id WHERE s.level_id=? AND s.revision=? AND s.category=?';
+  // A single read transaction prevents top entries, count, personal position
+  // and first submission disagreeing while an attempt commits or is erased.
+  const statements=[
+    stmt(env,`SELECT ${cols} ${from} ORDER BY ${ordering} LIMIT 50`,...key),
+    stmt(env,`SELECT ${cols} FROM first_scores s JOIN players p ON p.github_id=s.github_id
+      WHERE s.level_id=? AND s.revision=? ORDER BY s.seq LIMIT 1`,levelId,revision),
+    stmt(env,'SELECT COUNT(*) AS n FROM best_scores WHERE level_id=? AND revision=? AND category=?',...key),
+  ];
+  if(user) {
+    // Count the indexed prefix ahead of this specific player's best, using
+    // exactly the same deterministic tuple as the top-50 query.
+    const ahead=ordering.replaceAll('s.','other.');
+    statements.push(stmt(env,`SELECT ${cols},1+(SELECT COUNT(*) FROM best_scores other WHERE
+      other.level_id=s.level_id AND other.revision=s.revision AND other.category=s.category
+      AND (${ahead}) < (${ordering})) AS rank ${from} AND s.github_id=?
+      AND EXISTS(SELECT 1 FROM sessions WHERE token_hash=? AND github_id=s.github_id AND expires_at>${NOW})`,
+      ...key,user.github_id,user.tokenHash));
+  }
+  const [top,firstRow,total,personal]=await env.DB.batch(statements);
+  const firstSolver=firstRow.results[0],mine=personal?.results[0];
+  return json({levelId,revision,category,entries:top.results.map((row,index)=>({rank:index+1,...publicScore(row)})),
+    firstSolver:firstSolver?publicScore(firstSolver):null,totalPlayers:total.results[0].n,myEntry:mine?{rank:mine.rank,...publicScore(mine)}:null},200,ctx.origin);
 }
 async function deleteScores(request,ctx,env) {
   const user=await session(request,env);
@@ -332,8 +431,10 @@ async function deleteScores(request,ctx,env) {
   return json({removed:true},200,ctx.origin);
 }
 const routes = Object.freeze({
+  '/api/guest':['POST',createGuest], '/api/guest/name':['POST',renameGuest],
+  '/api/guest/recovery':['POST',issueRecovery], '/api/guest/restore':['POST',restoreGuest],
   '/api/session/exchange':['POST',exchange], '/api/session':['GET',async(request,ctx,env)=>{
-    const user=await session(request,env);return json({user:{login:user.login},expiresAt:user.expires_at},200,ctx.origin);
+    const user=await session(request,env);return json({user:user.public_id?guestUser(user):{login:user.login},expiresAt:user.expires_at},200,ctx.origin);
   }],
   '/api/logout':['POST',async(request,ctx,env)=>{
     const user=await session(request,env);
@@ -352,13 +453,14 @@ export default {
       const suppliedOrigin=request.headers.get('Origin');
       if(suppliedOrigin!==null&&suppliedOrigin!==ctx.origin) fail(403,'origin_denied');
       if(suppliedOrigin===ctx.origin) origin=ctx.origin;
+      if(['/auth/github','/auth/callback','/api/session/exchange'].includes(url.pathname)) requireOAuth(env);
       if(url.pathname==='/auth/github'&&request.method==='GET') return await authStart(request,url,ctx,env);
       if(url.pathname==='/auth/callback'&&request.method==='GET') return await authCallback(request,url,ctx,env);
       if(url.pathname==='/api/leaderboard'&&request.method==='GET') {
         // A public read may be made without an Origin (e.g. direct link).
         return await leaderboard(request,url,{...ctx,origin},env);
       }
-      const route=Object.hasOwn(routes,url.pathname)?routes[url.pathname]:null;
+      const route=url.pathname==='/api/leaderboard'?['GET']:Object.hasOwn(routes,url.pathname)?routes[url.pathname]:null;
       if(!route) fail(404,'not_found');
       if(!origin) fail(403,'origin_required');
       if(request.method==='OPTIONS') {
@@ -387,6 +489,11 @@ export default {
         await stmt(env,`DELETE FROM ${table} WHERE ${key} IN
           (SELECT ${key} FROM ${table} WHERE expires_at<=? ORDER BY expires_at LIMIT 1000)`,now).run();
       }
+      await stmt(env,`UPDATE guest_profiles SET recovery_used_hash=NULL,recovery_retry_until=NULL WHERE id IN
+        (SELECT id FROM guest_profiles WHERE recovery_retry_until<=? ORDER BY recovery_retry_until LIMIT 1000)`,now).run();
+      await stmt(env,`DELETE FROM guest_profiles WHERE id IN
+        (SELECT g.id FROM guest_profiles g WHERE g.recovery_hash IS NULL AND g.expires_at<=?
+        AND NOT EXISTS(SELECT 1 FROM players p WHERE p.github_id=-g.id) ORDER BY g.expires_at LIMIT 1000)`,now).run();
       await stmt(env,`DELETE FROM rate_limits WHERE (bucket,subject,window_at) IN
         (SELECT bucket,subject,window_at FROM rate_limits WHERE expires_at<=? ORDER BY expires_at LIMIT 1000)`,now).run();
     })());

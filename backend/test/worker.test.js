@@ -1,5 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import worker, { replay } from '../worker.js';
@@ -22,9 +22,11 @@ const direction=['U','D','L','R'].find(dir=>{
 });
 const longMoves=direction+inverse[direction]+level.solution;
 const board={levelId:level.id,revision:level.revision};
-function dbAdapter() {
+const migrationDir = new URL('../migrations/', import.meta.url);
+const upgrades = readdirSync(migrationDir).filter(name=>name.endsWith('.sql') && name!=='0001_init.sql').sort().map(name=>readFileSync(new URL(name,migrationDir),'utf8')).join('\n');
+function dbAdapter(upgrade=true) {
   const sql=new DatabaseSync(':memory:');
-  sql.exec('PRAGMA foreign_keys=ON;'+migration);
+  sql.exec('PRAGMA foreign_keys=ON;'+migration+(upgrade?upgrades:''));
   const wrap=(query,args=[])=>({
     bind(...values){return wrap(query,values)},
     async first(){return sql.prepare(query).get(...args)||null},
@@ -37,8 +39,8 @@ function dbAdapter() {
     catch(e){sql.exec('ROLLBACK');throw e}
   }}};
 }
-function setup(t) {
-  const {sql,db}=dbAdapter();
+function setup(t,upgrade=true) {
+  const {sql,db}=dbAdapter(upgrade);
   const env={DB:db,FRONTEND_URL:FRONT,API_ORIGIN:API,GITHUB_CLIENT_ID:'fake-client-id',
     GITHUB_CLIENT_SECRET:'fake-secret-not-a-real-credential',RATE_KEY:'a'.repeat(64)};
   const originalFetch=globalThis.fetch;
@@ -286,4 +288,162 @@ test('server clock regression fails closed rather than recording negative elapse
  assert.equal((await f.submit(a,id)).status,409);
  assert.equal((await f.leaderboard()).entries.length,0);
  assert.equal(f.sql.prepare('SELECT completed_at FROM attempts WHERE attempt_hash=?').get(hash(id)).completed_at,null);
+});
+
+const postGuest=(f,path,body,bearer,more={})=>f.call('/api/guest'+path,{method:'POST',body,bearer,...more});
+async function guest(f,nickname,more={}) {
+ const r=await postGuest(f,'',nickname===undefined?{}:{nickname},undefined,more);assert.equal(r.status,201);
+ const data=await r.json();assert.match(data.token,/^[A-Za-z0-9_-]{43}$/);
+ assert.equal(data.user.kind,'guest');assert.ok(data.user.id);
+ assert.equal(Object.hasOwn(data,'recoveryCode'),false);return data;
+}
+const restore=(f,recoveryCode,replacementToken=token())=>postGuest(f,'/restore',{recoveryCode,replacementToken});
+const boardPath=(category='moves')=>'/api/leaderboard?'+new URLSearchParams({...board,category});
+test('two guests can use one Unicode nickname without GitHub, keeping identities and score changes separate',async t=>{
+ const f=setup(t);delete f.env.GITHUB_CLIENT_ID;delete f.env.GITHUB_CLIENT_SECRET;
+ const a=await guest(f,'  بِلال 🎮  '),b=await guest(f,'بِلال 🎮'),c=await guest(f);
+ assert.notEqual(a.user.id,b.user.id);assert.notEqual(a.token,b.token);assert.equal(a.user.login,'بِلال 🎮');
+ assert.equal(c.user.login,'Guest');
+ assert.equal((await f.call('/auth/github?challenge='+token(),{origin:null})).status,503);
+ assert.equal(f.stats().exchanges,0);assert.deepEqual((await (await f.call('/api/session',{bearer:a.token})).json()).user,a.user);
+ const attempt=await f.start(a.token);
+ assert.equal((await f.submit(b.token,attempt)).status,404);
+ assert.equal((await f.submit(a.token,attempt)).status,200);
+ const b2=await f.start(b.token);
+ assert.equal((await f.submit(b.token,b2,longMoves)).status,200);
+ const rename=await postGuest(f,'/name',{nickname:'  Léo  '},b.token);assert.equal(rename.status,200);
+ assert.deepEqual((await rename.json()).user,{...b.user,login:'Léo'});
+ const scores=await (await f.call(boardPath(),{bearer:b.token})).json();
+ assert.equal(scores.totalPlayers,2);assert.equal(scores.myEntry.rank,2);assert.equal(scores.myEntry.login,'Léo');
+ assert.equal(scores.firstSolver.login,a.user.login);
+ assert.equal((await f.call('/api/scores/delete',{method:'POST',bearer:b.token,body:{confirm:true}})).status,200);
+ assert.equal((await f.leaderboard()).totalPlayers,1);
+ assert.equal((await f.call('/api/session',{bearer:b.token})).status,200,'score erasure does not change identity');
+});
+test('explicit private recovery rotates session atomically and consumes the code only once',async t=>{
+ const f=setup(t),a=await guest(f,'one');
+ const id=await f.start(a.token);assert.equal((await f.submit(a.token,id)).status,200);
+ const issue=async bearer=>{const r=await postGuest(f,'/recovery',{},bearer);assert.equal(r.status,200);return (await r.json()).recoveryCode};
+ const old=await issue(a.token),active=await issue(a.token);
+ assert.notEqual(active,a.token);assert.notEqual(active,old);
+ assert.equal((await restore(f,old)).status,401);
+ assert.equal((await restore(f,a.token)).status,401);
+ assert.equal((await f.call('/api/session',{bearer:active})).status,401);
+ for(const table of ['guest_profiles','sessions']) {
+  const dump=JSON.stringify(f.sql.prepare('SELECT * FROM '+table).all());
+  for(const secret of [active,old,a.token]) assert.equal(dump.includes(secret),false);
+ }
+ const responses=await Promise.all([1,2].map(()=>restore(f,active)));
+ assert.deepEqual(responses.map(r=>r.status).sort(),[200,401]);
+ const fresh=await responses.find(r=>r.status===200).json();
+ assert.deepEqual(fresh.user,a.user);assert.notEqual(fresh.token,a.token);assert.equal(Object.hasOwn(fresh,'recoveryCode'),false);
+ assert.equal((await f.call('/api/session',{bearer:a.token})).status,401);
+ assert.equal((await f.submit(a.token,id)).status,401);
+ assert.equal((await restore(f,active)).status,401);
+ let scores=await (await f.call(boardPath(),{bearer:fresh.token})).json();assert.equal(scores.myEntry.rank,1);
+ assert.equal(JSON.stringify(scores).includes(active),false);
+ assert.equal((await f.call('/api/logout',{method:'POST',bearer:fresh.token})).status,200);
+ assert.equal((await postGuest(f,'/recovery',{},fresh.token)).status,401);
+});
+test('guest actions enforce exact origin, bounded names and credentials, and paired write limits',async t=>{
+ const f=setup(t);
+ for(const bad of ['<b>Hi</b>','a\u0000b','a\u202Eb','😀'.repeat(33),{},42,null]) {
+  assert.equal((await postGuest(f,'',{nickname:bad})).status,400);
+ }
+ assert.equal((await postGuest(f,'',{id:'someone'})).status,400);
+ assert.equal((await postGuest(f,'',{},undefined,{origin:null})).status,403);
+ assert.equal((await postGuest(f,'',{},undefined,{origin:'https://not-the-game.example'})).status,403);
+ assert.equal((await postGuest(f,'/restore?recoveryCode='+token(),{})).status,400);
+ const a=await guest(f,undefined,{ip:'192.0.2.22'});
+ const recovered=await postGuest(f,'/recovery',{},a.token);assert.equal(recovered.headers.get('Cache-Control'),'no-store');
+ assert.equal((await f.call(boardPath(),{origin:null,bearer:a.token})).status,403);
+ assert.equal((await f.call(boardPath(),{bearer:token()})).status,401);
+ assert.equal((await f.call(boardPath(),{method:'OPTIONS',headers:{'Access-Control-Request-Method':'GET','Access-Control-Request-Headers':'authorization'}})).status,204);
+ let limited=false;
+ for(let i=0;i<15;i++){const r=await postGuest(f,'',{},undefined,{ip:'192.0.2.23'});if(r.status===429){limited=true;break}assert.equal(r.status,201)}
+ assert.equal(limited,true);
+ await restore(f,token());
+ f.sql.prepare("UPDATE rate_limits SET hits=99999 WHERE bucket='guest-restore'").run();
+ assert.equal((await restore(f,token())).status,429);
+ f.env.RATE_KEY='';assert.equal((await postGuest(f,'',{})).status,503);
+});
+test('existing GitHub scores survive forward migration; board includes personal rank outside top 50',async t=>{
+ const f=setup(t,false);
+ // Recreate the exact pre-upgrade persisted state, including the old atomic trigger.
+ f.sql.prepare("INSERT INTO attempts(attempt_hash,github_id,level_id,revision,started_at,expires_at) VALUES('legacy',101,?,?,1,9000)").run(board.levelId,board.revision);
+ f.sql.prepare("UPDATE attempts SET completed_at=2,elapsed_ms=1,moves=1,pushes=1,login='legacy' WHERE attempt_hash='legacy'").run();
+ const saved=f.sql.prepare('SELECT * FROM best_scores ORDER BY category').all();
+ f.sql.exec(upgrades);
+ assert.deepEqual(f.sql.prepare('SELECT * FROM best_scores ORDER BY category').all(),saved);
+ const a=await guest(f,'legacy');const id=await f.start(a.token);f.backdate(id,30000);assert.equal((await f.submit(a.token,id,longMoves)).status,200);
+ for(let i=200;i<250;i++){
+  f.sql.prepare('INSERT INTO players VALUES(?,?)').run(i,'player'+i);
+  f.sql.prepare("INSERT INTO best_scores VALUES(?,?,'time',?,1,1,2,2)").run(board.levelId,board.revision,i);
+ }
+ const ranked=await (await f.call(boardPath('time'),{bearer:a.token})).json();
+ assert.equal(ranked.totalPlayers,52);assert.equal(ranked.entries.length,50);assert.equal(ranked.myEntry.rank,52);
+ assert.equal(ranked.entries.some(e=>e.rank===52),false);assert.equal(ranked.firstSolver.login,'legacy');
+ assert.equal((await f.leaderboard('time')).myEntry,null);
+});
+
+test('lost restore response is recoverable by the same private receiver but never by another holder',async t=>{
+ const f=setup(t),old=await guest(f,'portable');
+ const code=(await (await postGuest(f,'/recovery',{},old.token)).json()).recoveryCode;
+ const replacement=token();
+ // Simulate receiver persisting its intended bearer before the request, then
+ // losing the successful response entirely.
+ assert.equal((await restore(f,code,replacement)).status,200);
+ assert.equal((await f.call('/api/session',{bearer:old.token})).status,401);
+ assert.equal((await restore(f,code,token())).status,401);
+ const retry=await restore(f,code,replacement);assert.equal(retry.status,200);
+ const receipt=await retry.json();assert.equal(receipt.token,replacement);assert.deepEqual(receipt.user,old.user);
+ const again=await restore(f,code,replacement);
+ assert.deepEqual(await again.json(),receipt,'retry neither rotates the bearer nor extends its expiry');
+ const dump=JSON.stringify(f.sql.prepare('SELECT * FROM guest_profiles').all());
+ assert.equal(dump.includes(code),false);assert.equal(dump.includes(replacement),false);
+ // A very late retry fails, but the receiver already holds the correct bearer.
+ f.sql.prepare('UPDATE guest_profiles SET recovery_retry_until=0').run();
+ assert.equal((await restore(f,code,replacement)).status,401);
+ assert.deepEqual(await (await f.call('/api/session',{bearer:replacement})).json(),
+  {user:old.user,expiresAt:receipt.expiresAt});
+ const nextCode=(await (await postGuest(f,'/recovery',{},replacement)).json()).recoveryCode;
+ const secondToken=token();
+ assert.equal((await restore(f,nextCode,secondToken)).status,200);
+ assert.equal((await restore(f,code,replacement)).status,401);
+ assert.equal((await f.call('/api/session',{bearer:replacement})).status,401);
+ await f.call('/api/logout',{method:'POST',bearer:secondToken});
+ assert.equal((await restore(f,nextCode,secondToken)).status,401,'a lost response retry cannot undo logout');
+});
+test('restore rejects a replacement already owned by another account without consuming the private code',async t=>{
+ const f=setup(t),a=await guest(f,'A'),b=await guest(f,'B');
+ const code=(await (await postGuest(f,'/recovery',{},a.token)).json()).recoveryCode;
+ assert.equal((await postGuest(f,'/restore',{recoveryCode:code})).status,400);
+ assert.equal((await restore(f,code,code)).status,400);
+ assert.equal((await restore(f,code,a.token)).status,401);
+ assert.equal((await restore(f,code,b.token)).status,401);
+ assert.equal((await f.call('/api/session',{bearer:a.token})).status,200);
+ assert.equal((await f.call('/api/session',{bearer:b.token})).status,200);
+ const fresh=token(),success=await restore(f,code,fresh);assert.equal(success.status,200);
+ assert.deepEqual((await success.json()).user,a.user);
+});
+
+test('receipt migration retains existing guest, ranked history and outstanding private code',async t=>{
+ const f=setup(t,false);
+ f.sql.exec(readFileSync(new URL('../migrations/0002_guests.sql',import.meta.url),'utf8'));
+ const old=token(),code=token();
+ f.sql.prepare('INSERT INTO guest_profiles(public_id,login,token_hash,expires_at,recovery_hash) VALUES(?,?,?,?,?)')
+  .run('pre-receipts-guest','existing',hash(old),Date.now()+3600000,hash('cratetrail-recovery-v1:'+code));
+ const id=await f.start(old);assert.equal((await f.submit(old,id)).status,200);
+ const before=f.sql.prepare('SELECT * FROM best_scores ORDER BY category').all();
+ f.sql.exec(readFileSync(new URL('../migrations/0003_guest_restore_receipts.sql',import.meta.url),'utf8'));
+ const fresh=token(),outcomes=await Promise.all([restore(f,code,fresh),restore(f,code,fresh)]);
+ assert.deepEqual(outcomes.map(r=>r.status),[200,200]);
+ const result=await outcomes[0].json();assert.deepEqual(await outcomes[1].json(),result);
+ assert.equal(result.token,fresh);assert.equal(result.user.id,'pre-receipts-guest');
+ assert.deepEqual(f.sql.prepare('SELECT * FROM best_scores ORDER BY category').all(),before);
+ assert.equal((await f.call('/api/session',{bearer:old})).status,401);
+ f.sql.prepare('UPDATE guest_profiles SET recovery_retry_until=0').run();
+ let task;await worker.scheduled(null,f.env,{waitUntil:p=>{task=p}});await task;
+ assert.equal(f.sql.prepare('SELECT recovery_used_hash FROM guest_profiles').get().recovery_used_hash,null);
+ assert.equal((await f.call('/api/session',{bearer:fresh})).status,200);
 });
