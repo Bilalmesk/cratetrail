@@ -1,4 +1,4 @@
-name = "cratetrail-api"
+name = "cratetrail-rankings-306e5751c71a61b7"
 main = "worker.js"
 compatibility_date = "2026-12-27"
 workers_dev = true
@@ -6,13 +6,16 @@ preview_urls = false
 
 [vars]
 FRONTEND_URL = "https://bilalmesk.github.io/cratetrail/"
-API_ORIGIN = "https://cratetrail-api.bilal-inbox-test.workers.dev"
+API_ORIGIN = "https://cratetrail-rankings-306e5751c71a61b7.bilal-inbox-test.workers.dev"
 GITHUB_CLIENT_ID = ""
+
+[secrets]
+required = ["RATE_KEY"]
 
 [[d1_databases]]
 binding = "DB"
-database_name = "cratetrail"
-database_id = "REPLACE_WITH_D1_DATABASE_ID"
+database_name = "cratetrail-rankings-306e5751c71a61b7"
+database_id = "c8d159f1-e5e8-4b69-9768-e5aeb978a83a"
 migrations_dir = "migrations"
 
 [triggers]
