@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { localPage } from './site-fixture.mjs';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { resolve, dirname, extname } from 'node:path';
@@ -16,7 +17,7 @@ const server = createServer(async (req,res) => {
     if (!path.startsWith(root+'/')) throw Error('outside');
     const bytes=await readFile(path);
     res.writeHead(200, {'Content-Type':mime[extname(path)] || 'application/octet-stream'});
-    res.end(bytes);
+    res.end(extname(path)==='.html' ? localPage(bytes.toString('utf8')) : bytes);
   } catch { if (!res.headersSent) res.writeHead(404); res.end(); }
 });
 await new Promise(r=>server.listen(0,'127.0.0.1',r));

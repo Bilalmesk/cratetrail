@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { localPage } from './site-fixture.mjs';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { resolve, dirname, extname } from 'node:path';
@@ -41,8 +42,8 @@ try{
  const ctx=await browser.newContext({viewport:{width:1440,height:1000},timezoneId:'America/Los_Angeles'});
  const page=await ctx.newPage();const errors=[];page.on('pageerror',e=>errors.push(e.message));
 
- // Fulfil with the same static source, changing only the deliberately blank API origin.
- const html=(await readFile(resolve(root,'index.html'),'utf8')).replace('name="cratetrail-api" content=""','name="cratetrail-api" content="'+origin+'"');
+ // Fulfil with the same static source, allowing only this loopback API in the test fixture.
+ const html=localPage(await readFile(resolve(root,'index.html'),'utf8'),origin);
  await page.route(url,route=>route.fulfill({contentType:'text/html',body:html}));
  await page.route(origin+'/api/**',async route=>{
   const req=route.request(),u=new URL(req.url()),a=req.headers().authorization;

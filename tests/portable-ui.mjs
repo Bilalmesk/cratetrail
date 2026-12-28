@@ -1,5 +1,6 @@
 // Three isolated browser profiles under the real Pages subpath; never talks to a deployed API.
 import assert from 'node:assert/strict';
+import { localPage } from './site-fixture.mjs';
 import {createServer} from 'node:http';
 import {readFile} from 'node:fs/promises';
 import {dirname,resolve,extname} from 'node:path';
@@ -11,7 +12,7 @@ const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 const server=createServer(async(req,res)=>{try{
  const pathname=new URL(req.url,'http://localhost').pathname;assert(pathname.startsWith('/cratetrail/'));
  const file=resolve(root,pathname.slice(12)||'index.html');assert(file.startsWith(root+'/'));
- const bytes=await readFile(file);res.writeHead(200,{'Content-Type':({'.html':'text/html','.js':'text/javascript','.css':'text/css','.svg':'image/svg+xml'})[extname(file)]});res.end(bytes);
+ const bytes=await readFile(file);res.writeHead(200,{'Content-Type':({'.html':'text/html','.js':'text/javascript','.css':'text/css','.svg':'image/svg+xml'})[extname(file)]});res.end(extname(file)==='.html' ? localPage(bytes.toString('utf8')) : bytes);
 }catch{res.writeHead(404);res.end();}});
 await new Promise(r=>server.listen(0,'127.0.0.1',r));
 const origin='http://127.0.0.1:'+server.address().port,url=origin+'/cratetrail/',arrow={U:'ArrowUp',D:'ArrowDown',L:'ArrowLeft',R:'ArrowRight'},errors=[];

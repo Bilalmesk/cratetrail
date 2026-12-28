@@ -45,9 +45,9 @@ In the Worker’s **Settings → Builds**, connect the existing GitHub repositor
 | --- | --- |
 | Repository | `Bilalmesk/cratetrail` |
 | Production branch | `main` |
-| Root directory | `backend` |
-| Build command | `npm test` |
-| Deploy command | `npx --yes wrangler@4.177.0 deploy --strict` |
+| Root directory | Repository root (leave blank if the UI uses the repository root by default) |
+| Build command | `cd backend && npm test` |
+| Deploy command | `cd backend && npx --yes wrangler@4.177.0 deploy --strict` |
 | Non-production branch deployments | Off |
 
 Use Node 22.13 or newer (Node 24 recommended). The test suite uses Node's built-in SQLite and the application's real SQL; it does not need production data or the runtime secret. Wrangler bundles the shared `engine.js` and `levels.js` from the root of the same checkout. Strict deploy refuses conflicting remote changes; resolve genuine conflicts with the documented production configuration rather than bypassing it. If the first connection did not start a production build, use the Build dashboard's retry/build control when available. Check the build logs and deployed version's commit before activating the frontend. Do not use Git Builds to apply remote migrations automatically.
@@ -64,7 +64,7 @@ curl.exe -i -H "Origin: https://unrelated.example" "https://cratetrail-rankings-
 
 Expect **401** JSON `sign_in_required` with the exact allowed CORS origin, **200** board JSON (empty entries and null first solver only on a fresh database), and **403** for the unrelated origin without an allow-origin header. A default Hello World response is not the rankings API; inspect Git Builds and the deployed version. Any unexpected response or configuration failure means stop and verify deployment, D1 migrations, origins and the runtime secret.
 
-The root Pages `<meta name="cratetrail-api" content="">` remains empty until the deployed API has been verified. When ready, set it to the exact verified HTTPS origin and restrict the Pages CSP `connect-src` to `'self'` and that origin. Keep scripts local and retain `object-src 'none'` and `base-uri 'self'`. After publishing, test with two independent browser profiles: same nickname but separate ranked identities, one explicitly consented verified attempt each, all three ranking categories, first accepted submission, player count and own position. Verify private transfer invalidates only the transferred identity's previous bearer. Print no bearer or recovery code. Do not advertise production rankings until these checks pass.
+Enable the root Pages `cratetrail-api` meta tag only after the deployed API has been verified. Its value must be the exact verified HTTPS origin, and the Pages CSP `connect-src` must allow only `'self'` and that origin. To return to local-only mode, clear the meta tag's content and remove the API origin from `connect-src`. Keep scripts local and retain `object-src 'none'` and `base-uri 'self'`. After publishing, test with two independent browser profiles: same nickname but separate ranked identities, one explicitly consented verified attempt each, all three ranking categories, first accepted submission, player count and own position. Verify private transfer invalidates only the transferred identity's previous bearer. Print no bearer or recovery code. Do not advertise production rankings until these checks pass.
 
 ## Guest profile and private transfer
 

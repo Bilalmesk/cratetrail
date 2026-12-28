@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#111c24">
-  <!-- Set the deployed HTTPS Worker origin here to enable verified guest rankings. -->
-  <meta name="cratetrail-api" content="">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self' https://cratetrail-rankings-306e5751c71a61b7.bilal-inbox-test.workers.dev; object-src 'none'; base-uri 'self'; form-action 'self'">
+  <meta name="cratetrail-api" content="https://cratetrail-rankings-306e5751c71a61b7.bilal-inbox-test.workers.dev">
   <meta name="description" content="A quiet collection of original box-pushing puzzles. Play, think, undo, and find your way.">
   <title>CrateTrail — Make room for what's next</title>
   <link rel="icon" href="./icon.svg" type="image/svg+xml">
