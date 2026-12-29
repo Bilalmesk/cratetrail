@@ -6,7 +6,7 @@ A browser-based Sokoban puzzle game with **1,000 original, replay-verified level
 - Mobile: use the direction pad or swipe on the board.
 - Choose a collection from Levels or the sidebar. Finish a puzzle to unlock its successor; the first puzzle in each collection is available immediately.
 - Start immediately as a guest. Add an optional name under **Guest profile**. Your active trail, best runs, daily results and settings are saved in this browser.
-- Daily mode selects a level from the catalog deterministically using the UTC date. Local daily results are saved by date.
+- Daily Dispatch invites new guests to today’s server-confirmed UTC challenge. Expert days use six-crate puzzles with at least 40 proven pushes. Future days cannot be selected; existing saved trails remain available for private practice.
 - Midnight and Daybreak themes, optional timer and reduced motion.
 - Hints use a verified reference route, not a guaranteed shortest path. Published level data contains reference solutions.
 
@@ -38,9 +38,11 @@ The static site works on its own without a sign-in service. To connect shared ra
 
 ## Ranked attempts
 
-Choose **Rankings** to see the local best for this puzzle. If the ranking service is connected, you can compare fastest recorded online time, fewest moves, fewest pushes, the first verified submission, and your place among all ranked players. Guest names are public display labels, not unique identities.
+Open **World board** from the game or from a victory screen to see verified results for that puzzle. The fastest time, fewest moves and fewest pushes are separate rankings. Your own position is included even outside the top 50. The earliest verified submission is a separate record, not the fastest time.
 
-**Start ranked run** starts a fresh attempt and consents to submitting the completed replay. The server validates the moves and measures elapsed time including pauses and network delay. Imported progress, hints and resumed practice runs never earn a global score on their own. A verified replay is not proof of manual play or optimality. Use **Settings → Remove my public scores** to remove public results without clearing local progress.
+Your first legal move in a **fresh** puzzle starts a timed world run automatically. You don’t need an account or a name. Solving sends the replay for verification and lists the accepted result under your guest name. The finish popup compares the fastest player’s time with your run and your best world standing. Timing includes pauses and network delay. A verified replay does not prove manual play or optimality.
+
+For a private run, choose **Play privately instead** before moving. Offline play, hints and imported or resumed routes don’t enter the board. Progress, settings and portable saves still work. **Settings → Remove my public scores** deletes your public results without clearing your local trail.
 
 ## Tests and level generation
 
@@ -55,6 +57,8 @@ The catalog is generated from independently designed procedural layouts. All ref
 npm install --no-save playwright
 CHROMIUM_PATH=/path/to/chromium node tests/ui-smoke.mjs
 CHROMIUM_PATH=/path/to/chromium node tests/ranked-ui.test.mjs
+CHROMIUM_PATH=/path/to/chromium node tests/world-board-ui.mjs
+CHROMIUM_PATH=/path/to/chromium node tests/dispatch-ui.mjs
 CHROMIUM_PATH=/path/to/chromium node tests/portable-ui.mjs
 ```
 

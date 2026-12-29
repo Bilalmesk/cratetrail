@@ -48,6 +48,7 @@ try{
  await page.route(origin+'/api/**',async route=>{
   const req=route.request(),u=new URL(req.url()),a=req.headers().authorization;
   const json=(body,status=200)=>route.fulfill({status,contentType:'application/json',body:JSON.stringify(body)});
+  if(u.pathname==='/api/daily')return json({},404);
   if(u.pathname==='/api/guest'){assert.equal(a,undefined);guests++;return json({token,user:{kind:'guest',id:'test-id',login},expiresAt:Date.now()+120000},201);}
   if(u.pathname==='/api/guest/recovery'){assert.equal(a,'Bearer '+token);keys++;return json({recoveryCode:'test-private-transfer-key'});}
   if(u.pathname==='/api/guest/restore'){
@@ -90,7 +91,7 @@ try{
   throw Error('Unexpected API path '+u.pathname);
  });
  await page.goto(url);
- await page.locator('#board .tile').first().waitFor();assert.equal(guests,0,'offline play did not create an identity');
+ await page.locator('#board .tile').first().waitFor();await page.locator('#dispatch-later').click();assert.equal(guests,0,'offline play did not create an identity');
  await page.locator('#leaderboard-btn').click();
  await page.waitForFunction(()=>!document.querySelector('#ranked-first').hidden);
  // Assert the response order and every displayed score, not only the top player.
@@ -103,12 +104,12 @@ try{
   assert.equal(await firstCard.locator('time').innerText(),'2026-12-24 UTC');
   assert.equal(await firstCard.locator('time').getAttribute('datetime'),'2026-12-24T00:05:00.000Z');
   assert.match(await firstCard.innerText(),/0:20\.00/);
-  assert.equal(await page.locator('#rank-category option[value=time]').innerText(),'Fastest recorded online attempt');
+  assert.equal(await page.locator('[data-metric=time]').innerText(),'Fastest time');
   const rows=page.locator('#rank-rows tr');
   assert.equal(await rows.count(),boardOrder[category].length);
   for(const [rank,i] of boardOrder[category].entries()){
    const row=rows.nth(rank), cells=row.locator('td'), entry=boardScores[i];
-   const seconds=Math.floor(entry.elapsedMs/1000), elapsed=Math.floor(seconds/60)+':'+String(seconds%60).padStart(2,'0')+'.'+String(Math.floor(entry.elapsedMs%1000/10)).padStart(2,'0');
+   const seconds=Math.floor(entry.elapsedMs/1000), elapsed=Math.floor(seconds/60)+':'+String(seconds%60).padStart(2,'0')+'.'+String(entry.elapsedMs%1000).padStart(3,'0');
    assert.equal(await cells.nth(0).innerText(),String(rank+1));
    assert.equal(await cells.nth(1).innerText(),entry.login+'\n'+(dates[i]?dates[i]+' UTC':'Date unavailable'));
    assert.deepEqual(await cells.allInnerTexts().then(a=>a.slice(2)),[elapsed,String(entry.pushes),String(entry.moves)]);
@@ -118,7 +119,7 @@ try{
  };
  await verifyBoard('time');
  for(const category of ['moves','pushes']){
-  await page.locator('#rank-category').selectOption(category);
+  await page.locator('[data-metric='+category+']').click();
   await verifyBoard(category);
  }
  await page.setViewportSize({width:320,height:660});

@@ -50,7 +50,7 @@ In the Worker’s **Settings → Builds**, connect the existing GitHub repositor
 | Deploy command | `cd backend && npx --yes wrangler@4.177.0 deploy --strict` |
 | Non-production branch deployments | Off |
 
-Use Node 22.13 or newer (Node 24 recommended). The test suite uses Node's built-in SQLite and the application's real SQL; it does not need production data or the runtime secret. Wrangler bundles the shared `engine.js` and `levels.js` from the root of the same checkout. Strict deploy refuses conflicting remote changes; resolve genuine conflicts with the documented production configuration rather than bypassing it. If the first connection did not start a production build, use the Build dashboard's retry/build control when available. Check the build logs and deployed version's commit before activating the frontend. Do not use Git Builds to apply remote migrations automatically.
+Use Node 22.13 or newer (Node 24 recommended). The test suite uses Node's built-in SQLite and the application's real SQL; it does not need production data or the runtime secret. Wrangler bundles the shared `engine.js`, `levels.js`, and `daily.js` from the root of the same checkout. Strict deploy refuses conflicting remote changes; resolve genuine conflicts with the documented production configuration rather than bypassing it. If the first connection did not start a production build, use the Build dashboard's retry/build control when available. Check the build logs and deployed version's commit before activating the frontend. Do not use Git Builds to apply remote migrations automatically.
 
 ### 3. Verify the running API
 
@@ -65,6 +65,18 @@ curl.exe -i -H "Origin: https://unrelated.example" "https://cratetrail-rankings-
 Expect **401** JSON `sign_in_required` with the exact allowed CORS origin, **200** board JSON (empty entries and null first solver only on a fresh database), and **403** for the unrelated origin without an allow-origin header. A default Hello World response is not the rankings API; inspect Git Builds and the deployed version. Any unexpected response or configuration failure means stop and verify deployment, D1 migrations, origins and the runtime secret.
 
 Enable the root Pages `cratetrail-api` meta tag only after the deployed API has been verified. Its value must be the exact verified HTTPS origin, and the Pages CSP `connect-src` must allow only `'self'` and that origin. To return to local-only mode, clear the meta tag's content and remove the API origin from `connect-src`. Keep scripts local and retain `object-src 'none'` and `base-uri 'self'`. After publishing, test with two independent browser profiles: same nickname but separate ranked identities, one explicitly consented verified attempt each, all three ranking categories, first accepted submission, player count and own position. Verify private transfer invalidates only the transferred identity's previous bearer. Print no bearer or recovery code. Do not advertise production rankings until these checks pass.
+
+## Daily challenges (UTC)
+
+`GET /api/daily` takes no parameters and needs no account. It returns only the current challenge:
+`date`, `levelId`, `revision`, `serverNow`, `opensAt`, `endsAt` (timestamps are Unix milliseconds), and `mode`.
+Use the server clock for ranked play. This prevents opening tomorrow’s competition; the publicly shipped game catalog is not secret.
+
+For a daily, include its `dailyDate` (YYYY-MM-DD) alongside the usual board fields in `POST /api/attempts/start`, `POST /api/scores` and `GET /api/leaderboard`. The start and leaderboard responses echo it. Omitting the field selects the ordinary catalog board. On the expert schedule, scores, first finisher, and personal rank are specific to that date; ordinary play, imported saves and repeat appearances of the same board do not populate it.
+
+The service admits new daily starts only for today’s exact board revision. The server timer ends after four hours or at the next UTC midnight, whichever comes first. An unfinished run cannot enter the board after that deadline. A run already accepted before close can retry the identical receipt for the usual 24 hours without submitting a second score.
+
+Through **2026-12-29 UTC**, keep the published puzzle and its existing level-wide rankings; outstanding ordinary attempts retain their original deadline. Starting **2026-12-30 UTC**, a frozen 22-day Expert rotation uses six-crate Expedition puzzles with independently verified minimums of 40–53 pushes. The included solutions also change which crate is pushed at least ten times; this is a property of those routes, not a claim about every solution or every player’s experience. No database migration or rewriting of existing scores is required.
 
 ## Guest profile and private transfer
 

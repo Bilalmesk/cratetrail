@@ -40,9 +40,8 @@
       <div id="pack-list" class="pack-list"></div>
       <div class="daily-card">
         <span aria-hidden="true" class="daily-icon">◈</span>
-        <div><strong>Daily trail</strong><p>A new challenge picked from the collection each day. Your score stays here on this device.</p></div>
-        <label class="date-label" for="daily-date">Choose a date</label>
-        <div class="date-row"><input type="date" id="daily-date"><button class="btn" id="daily-open-btn">Play</button></div>
+        <div><strong>Daily Dispatch</strong><p id="daily-summary">One challenge, one UTC day.</p></div>
+        <button class="btn daily-card-action" id="daily-open-btn">Today's challenge →</button>
       </div>
     </aside>
 
@@ -62,8 +61,9 @@
         <div class="stat goal-stat"><span class="stat-icon goal-icon" aria-hidden="true">◎</span><div><span class="stat-label">Placed</span><strong id="placed">0 / 0</strong></div></div>
       </div>
 
-      <div class="online-strip"><div><span class="online-indicator"></span><span id="account-status">Playing locally</span></div><div><button id="account-btn" class="btn mini-btn" aria-label="Open guest profile">Guest profile</button><button id="leaderboard-btn" class="btn mini-btn"><span aria-hidden="true">♜</span> Rankings</button></div></div>
+      <div class="online-strip"><div><span class="online-indicator"></span><span id="account-status">Playing locally</span></div><div><button id="account-btn" class="btn mini-btn" aria-label="Open guest profile">Guest profile</button><button id="leaderboard-btn" class="btn mini-btn"><span aria-hidden="true">▥</span> World board</button></div></div>
       <div class="rank-banner" id="rank-banner" hidden><span id="rank-message">Ranked run · server clock continues until submission.</span><button class="btn mini-btn" id="rank-cancel-btn">Continue locally</button></div>
+      <p class="play-disclosure" id="play-disclosure">New online runs join the world board. Play under a guest name; only verified finishes are listed. <button type="button" id="practice-only">Play privately instead</button></p>
       <div class="play-area">
         <div class="board-frame">
           <div class="board-top"><span><i></i> PUZZLE FLOOR</span><span id="board-size"></span></div>
@@ -72,6 +72,7 @@
         </div>
       </div>
 
+      <div id="mobile-controls" class="mobile-controls"></div>
       <div class="toolbar" aria-label="Puzzle actions">
         <button class="btn tool-btn" id="undo-btn" title="Undo (U or Z)"><span aria-hidden="true">↶</span> Undo</button>
         <button class="btn tool-btn" id="restart-btn" title="Restart (R)"><span aria-hidden="true">↻</span> Restart</button>
@@ -92,14 +93,14 @@
 
     <aside class="control-card" aria-label="Game controls">
       <div class="control-heading"><span class="eyebrow">YOUR MOVE</span><h2>Take the next step.</h2><p>Use the arrows below, your keyboard, or swipe on the board.</p></div>
-      <div class="dpad" role="group" aria-label="Direction controls">
+      <div id="desktop-controls"><div class="dpad" role="group" aria-label="Direction controls">
         <button class="dpad-key up" data-dir="U" aria-label="Move up">↑</button>
         <button class="dpad-key left" data-dir="L" aria-label="Move left">←</button>
         <span aria-hidden="true" class="dpad-center">◆</span>
         <button class="dpad-key right" data-dir="R" aria-label="Move right">→</button>
         <button class="dpad-key down" data-dir="D" aria-label="Move down">↓</button>
       </div>
-      <div class="shortcuts">
+      </div><div class="shortcuts">
         <h3>Keyboard</h3>
         <div><span>Move</span><kbd>↑←↓→</kbd><kbd>WASD</kbd></div>
         <div><span>Undo</span><kbd>U</kbd><kbd>Z</kbd></div>
@@ -119,7 +120,17 @@
     <p class="modal-text">Start any collection. Complete puzzles to open the next one in that trail.</p>
     <label class="field-label" for="pack-select">Collection</label><select id="pack-select"></select>
     <div id="level-grid" class="level-grid"></div>
+    <nav class="picker-pages" aria-label="Puzzle pages"><button class="btn" id="picker-prev">← Previous</button><span id="picker-range" role="status"></span><button class="btn" id="picker-next">Next →</button></nav>
     <div class="modal-foot"><span class="key-description"><i class="open-dot"></i>Available</span><span class="key-description"><i class="solved-dot"></i>Completed</span><span class="key-description"><i class="locked-dot"></i>Locked</span></div>
+  </dialog>
+  <dialog id="dispatch-dialog" class="modal dispatch-ticket" aria-labelledby="dispatch-title" aria-describedby="dispatch-copy">
+    <div class="dispatch-head"><span class="eyebrow">✦ DAILY DISPATCH</span><button class="btn icon-btn" id="dispatch-close" aria-label="Dismiss daily challenge" autofocus>×</button></div>
+    <div class="dispatch-art" aria-hidden="true"><span></span><i></i><b></b><em></em><small>CT · 24H</small></div>
+    <p class="dispatch-tag" id="dispatch-tag">ONE DAY · ONE TRAIL</p><h2 id="dispatch-title">Your next challenge awaits.</h2>
+    <p class="modal-text" id="dispatch-copy">Checking today's challenge with the dispatch service. Your ordinary trails remain available.</p>
+    <div class="dispatch-facts" id="dispatch-facts" hidden><div><small>Difficulty</small><strong id="dispatch-difficulty"></strong></div><div><small>Challenge closes in</small><strong id="dispatch-countdown"></strong></div></div>
+    <button class="btn primary full" id="dispatch-play" disabled>Play today’s challenge →</button><button class="btn full" id="dispatch-retry" hidden>Check today's challenge</button>
+    <button class="btn full ghost" id="dispatch-later">Not now</button><p class="dispatch-note">A fresh challenge opens at 00:00 UTC. No date picker. Your saved older trails stay available to resume privately.</p>
   </dialog>
   <dialog id="settings-dialog" class="modal" aria-labelledby="settings-title">
     <div class="modal-head"><div><span class="eyebrow">MAKE IT YOURS</span><h2 id="settings-title">Settings</h2></div><button id="settings-close" class="btn icon-btn" aria-label="Close settings">×</button></div>
@@ -143,21 +154,28 @@
     <div class="victory-illustration" aria-hidden="true"><span>✓</span><i></i><i></i><i></i></div>
     <span class="eyebrow">EVERY CRATE IN ITS PLACE</span><h2 id="victory-title">Trail cleared!</h2><p id="victory-copy" class="modal-text">Nice work.</p>
     <div id="victory-stats" class="victory-stats"></div>
+    <section id="finish-standing" class="finish-standing" aria-live="polite" hidden><span class="eyebrow">WORLD FINISH LINE</span><p id="finish-state"></p>
+      <div id="finish-leader" class="split-tile" hidden><small>Fastest verified player</small><strong dir="auto" id="finish-winner"></strong><b id="finish-time"></b></div>
+      <div id="finish-self" class="split-tile" hidden><small>Your world standing</small><strong id="finish-place"></strong><b id="finish-best"></b></div>
+      <button id="finish-retry" type="button" class="btn mini-btn" hidden>Refresh standings</button>
+    </section>
+    <button id="victory-board" class="btn full world-primary">View world board</button>
     <button class="btn primary full" id="next-btn">Next puzzle →</button>
     <button class="btn full score-submit" id="submit-score-btn" hidden>Retry verified score submission</button><p id="score-status" class="modal-text" role="status" hidden></p>
-    <div class="modal-actions"><button class="btn" id="replay-btn">Play again</button><button class="btn" id="victory-close">View board</button></div>
+    <div class="modal-actions"><button class="btn" id="replay-btn">Play again</button><button class="btn" id="victory-close">Back to puzzle</button></div>
   </dialog>
   <dialog id="leaderboard-dialog" class="modal wide" aria-labelledby="leaderboard-title">
-    <div class="modal-head"><div><span class="eyebrow">PLAY TOGETHER</span><h2 id="leaderboard-title">Trail rankings</h2></div><button id="leaderboard-close" class="btn icon-btn" aria-label="Close rankings">×</button></div>
+    <div class="modal-head world-heading"><div><span class="eyebrow">CRATETRAIL / WORLD STANDINGS</span><h2 id="leaderboard-title">World board</h2></div><button id="leaderboard-close" class="btn icon-btn" aria-label="Close world board">×</button></div>
     <p class="modal-text" id="leaderboard-scope">Current puzzle</p>
-    <p id="personal-score" class="first-solver"></p><div id="my-rank" class="modal-text" role="status" hidden></div><div id="global-board" hidden>
-    <div id="ranked-first" class="first-solver" hidden></div>
-    <label class="field-label" for="rank-category">Rank by</label><select id="rank-category" class="rank-category"><option value="time">Fastest recorded online attempt</option><option value="pushes">Fewest pushes</option><option value="moves">Fewest moves</option></select>
-
-    <table class="rank-table" id="rank-table" hidden><thead><tr><th>Rank</th><th>Player</th><th>Time</th><th>Pushes</th><th>Moves</th></tr></thead><tbody id="rank-rows"></tbody></table>
-    <p class="modal-text">Rankings count the submitted legal replay. The first verified submission is the earliest accepted replay still listed. Dates show submission day in UTC. Global time is measured by the server from the ranked start through completion submission, including pauses and network delay. Reference solutions are public. This is not proof of manual play or an optimal solution.</p>
-    </div><div id="leaderboard-state" role="status" class="ranking-state"></div>
-    <div id="ranked-start-panel" hidden><p class="modal-text">Start a fresh ranked run. Your puzzle starts over and the server starts its clock. Solving publishes your score as <strong dir="auto" id="public-name">Guest</strong>; the server checks your move replay. Your ordinary saves stay local.</p><button class="btn primary full" id="ranked-start-btn">Start ranked run &amp; submit on solve</button></div>
+    <div class="metric-rail" role="group" aria-label="Ranking metric"><button type="button" data-metric="time" aria-pressed="true">Fastest time</button><button type="button" data-metric="pushes" aria-pressed="false">Fewest pushes</button><button type="button" data-metric="moves" aria-pressed="false">Fewest moves</button></div>
+    <div id="leaderboard-state" role="status" class="ranking-state">Fetching verified rankings…</div>
+    <button id="board-retry" class="btn mini-btn" hidden>Retry world board</button>
+    <div id="global-board">
+      <div class="standing-tiles"><div id="fastest-card" class="split-tile leader-tile" hidden><small id="metric-heading"></small><strong id="metric-leader" dir="auto"></strong><b id="metric-value"></b></div><div id="my-rank" class="split-tile own-tile" role="status" hidden></div></div>
+      <table class="rank-table" id="rank-table" hidden><caption class="sr-only">Verified world standings for this puzzle</caption><thead><tr><th>Rank</th><th>Player</th><th>Time</th><th>Pushes</th><th>Moves</th></tr></thead><tbody id="rank-rows"></tbody></table>
+      <div id="ranked-first" class="record-note" hidden></div>
+      <p class="record-note">Time runs from the online start through verified submission, including pauses. Each guest has one best result per category.</p>
+    </div><div id="ranked-start-panel" hidden><p class="modal-text">Want another try? Start a fresh run as <strong dir="auto" id="public-name">Guest</strong>. This resets this puzzle’s current route.</p><button class="btn full" id="ranked-start-btn">Start fresh ranked run</button></div>
   </dialog>
   <dialog id="profile-dialog" class="modal" aria-labelledby="profile-title">
     <div class="modal-head"><div><span class="eyebrow">TRAIL PASSPORT</span><h2 id="profile-title">Guest profile</h2></div><button id="profile-close" class="btn icon-btn" aria-label="Close guest profile">×</button></div>

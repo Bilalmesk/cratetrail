@@ -32,6 +32,7 @@ try {
   const errors=[]; page.on('pageerror',e=>errors.push(e.message));
   await page.goto(url);
   await page.locator('#board .tile').first().waitFor({timeout:12000}).catch(()=>{ throw Error('Playable board did not appear'); });
+  await page.locator('#dispatch-later').click();
   const {levels} = await import(pathToFileURL(resolve(root,'levels.js')));
   const first = levels[0];
   const starter = Array.from(first.solution);
@@ -71,7 +72,8 @@ try {
   assert(await page.locator('#level-grid button.completed').count()>=1);
   await page.keyboard.press('Escape');
   await page.locator('#daily-btn').click();
-  assert.match(await page.locator('#level-kicker').innerText(),/Daily/i);
+  assert(await page.locator('#dispatch-play').isDisabled());
+  await page.locator('#dispatch-later').click();
   await page.locator('#leaderboard-btn').click();
   assert.match(await page.locator('#leaderboard-state').innerText(),/not connected/);
   assert(await page.locator('#account-btn').isEnabled(),'local profile is always available');
@@ -89,6 +91,7 @@ try {
   const mp=await mobile.newPage(); const me=[];mp.on('pageerror',e=>me.push(e.message));
   await mp.goto(url);
   await mp.locator('#board .tile').first().waitFor();
+  await mp.locator('#dispatch-later').tap();
   await mp.locator('[data-dir="'+starter[0]+'"]').tap();
   assert.equal(await mp.locator('#moves').innerText(),'1','mobile D-pad accepted movement');
   await mp.locator('#victory-close').tap();

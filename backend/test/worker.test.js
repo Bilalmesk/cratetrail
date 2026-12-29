@@ -447,3 +447,70 @@ test('receipt migration retains existing guest, ranked history and outstanding p
  assert.equal(f.sql.prepare('SELECT recovery_used_hash FROM guest_profiles').get().recovery_used_hash,null);
  assert.equal((await f.call('/api/session',{bearer:fresh})).status,200);
 });
+
+function dailyClock(t,f,initial){
+ let wall=initial, dbTime=initial;
+ t.mock.method(Date,'now',()=>wall);
+ // The real SQL uses SQLite time, not Date.now(). Control the two boundaries independently.
+ f.sql.function('julianday',name=>{assert.equal(name,'now');return dbTime/86400000+2440587.5;});
+ return {set(ms){wall=dbTime=ms;},setSql(ms){dbTime=ms;}};
+}
+const firstExpert=Date.UTC(2026,11,30),midnight=firstExpert+86400000;
+test('daily reveal trusts server UTC, not an input date; date-locked attempts and boards are isolated',async t=>{
+ const f=setup(t), clock=dailyClock(t,f,firstExpert+3600000);
+ const info=await f.call('/api/daily',{origin:null});assert.equal(info.status,200);
+ const challenge=await info.json();assert.equal(challenge.date,'2026-12-30');assert.equal(challenge.mode,'expert');
+ assert.equal(challenge.endsAt,midnight);assert.equal(info.headers.get('Cache-Control'),'no-store');
+ assert.equal((await f.call('/api/daily?date=2026-12-31',{origin:null})).status,400);
+ const selected=levels.find(l=>l.id===challenge.levelId);
+ const regular={levelId:selected.id,revision:selected.revision}, daily={...regular,dailyDate:challenge.date};
+ const guest=await (await f.call('/api/guest',{method:'POST',body:{nickname:'Synthetic'}})).json(),bearer=guest.token;
+ const begin=body=>f.call('/api/attempts/start',{method:'POST',body,bearer});
+ const board=async scope=>{const r=await f.call('/api/leaderboard?'+new URLSearchParams(scope),{origin:null});return [r.status,await r.json()];};
+ for(const date of ['2026-12-29','2026-12-31','2026-02-30','',null]){
+   assert.equal((await begin({...regular,dailyDate:date})).status,409);
+ }
+ for(const wrong of [{...daily,levelId:levels[0].id,revision:levels[0].revision},{...daily,dailyDate:'2026-12-31'}]){
+   assert.equal((await begin(wrong)).status,409);
+   assert.equal((await board(wrong))[0],409);
+ }
+ const won=async(scope,id,moves=selected.solution)=>f.call('/api/scores',{method:'POST',bearer,body:{...scope,attemptId:id,moves,consent:true}});
+ const entered=await begin(daily);assert.equal(entered.status,201);const grant=await entered.json();assert.equal(grant.dailyDate,challenge.date);const receipt=grant.attemptId;
+ assert.equal((await won(regular,receipt)).status,404);
+ const normal=await (await begin(regular)).json();assert.equal((await won(daily,normal.attemptId)).status,404);
+ const finish=await won(daily,receipt);assert.equal(finish.status,200);
+ const dailyBoard=(await board(daily))[1];assert.equal(dailyBoard.dailyDate,challenge.date);assert.equal(dailyBoard.totalPlayers,1);assert.equal(dailyBoard.firstSolver.login,'Synthetic');
+ assert.equal((await board(regular))[1].totalPlayers,0);
+ clock.set(midnight);assert.equal((await begin(daily)).status,409);
+ assert.equal((await board(daily))[0],409);
+ // A confirmed score can recover its original submission receipt without editing any board.
+ assert.equal((await won(daily,receipt)).status,200);assert.equal((await won(daily,receipt,selected.solution+'R')).status,409);
+ assert.equal(f.sql.prepare('SELECT COUNT(*) AS n FROM first_scores').get().n,1);
+ clock.set(firstExpert+22*86400000+3600000);const repeat=(await (await f.call('/api/daily')).json());
+ assert.equal(repeat.levelId,selected.id);
+ const repeatBoard=(await board({...regular,dailyDate:repeat.date}))[1];assert.equal(repeatBoard.totalPlayers,0);assert.equal(repeatBoard.firstSolver,null);
+});
+test('daily start and finish close at the SQL clock boundary, while a pre-cutover ordinary attempt survives',async t=>{
+ const f=setup(t),clock=dailyClock(t,f,firstExpert-60000);
+ const response=await f.call('/api/guest',{method:'POST',body:{nickname:'Midnight'}});
+ const {token:bearer}=await response.json(),classic=levels.find(l=>l.id==='summit-149');
+ const normal={levelId:classic.id,revision:classic.revision}, today={...normal,dailyDate:'2026-12-29'};
+ const start=scope=>f.call('/api/attempts/start',{method:'POST',bearer,body:scope});
+ const submit=(scope,id,sol)=>f.call('/api/scores',{method:'POST',bearer,body:{...scope,attemptId:id,moves:sol,consent:true}});
+ const old=await (await start(normal)).json();
+ const classicTimed=await (await start(today)).json();assert.equal(classicTimed.expiresAt,firstExpert);
+ const finish=await submit(today,classicTimed.attemptId,classic.solution);assert.equal(finish.status,200);
+ const oldBoard=await (await f.call('/api/leaderboard?'+new URLSearchParams(normal))).json();assert.equal(oldBoard.totalPlayers,1);
+ clock.set(firstExpert+1000);
+ assert.equal((await submit(today,old.attemptId,classic.solution)).status,409); // cannot relabel an old ordinary attempt
+ assert.equal((await submit(normal,old.attemptId,classic.solution)).status,200);
+ const info=await (await f.call('/api/daily')).json(),expert=levels.find(x=>x.id===info.levelId);
+ const scoped={levelId:expert.id,revision:expert.revision,dailyDate:info.date};clock.set(midnight-10);
+ const beforeClose=await start(scoped);assert.equal(beforeClose.status,201);const attempt=await beforeClose.json();
+ assert.equal(attempt.expiresAt,midnight);
+ clock.setSql(midnight); // Edge worker admitted the request just before midnight; D1 commits after.
+ assert.equal((await start(scoped)).status,409);
+ assert.equal((await submit(scoped,attempt.attemptId,expert.solution)).status,409);
+ clock.set(midnight);assert.equal((await submit(scoped,attempt.attemptId,expert.solution)).status,404);
+ assert.equal(f.sql.prepare('SELECT COUNT(*) AS n FROM first_scores').get().n,1);
+});

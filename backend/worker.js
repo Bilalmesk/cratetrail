@@ -1,4 +1,5 @@
 import { levels } from '../levels.js';
+import { dailyInfo, dailyLevel, utcDate, EXPERT_START } from '../daily.js';
 import { parseLevel, move, isSolved } from '../engine.js';
 
 const BY_ID = new Map(levels.map(level => [level.id, level]));
@@ -335,51 +336,73 @@ async function restoreGuest(request,ctx,env) {
 }
 const publicScore=row=>({login:row.login,moves:row.moves,pushes:row.pushes,elapsedMs:row.elapsed_ms,completedAt:row.completed_at});
 const resultFor=row=>({result:publicScore(row),best:{login:row.login,moves:row.best_moves,pushes:row.best_pushes,elapsedMs:row.best_elapsed_ms,completedAt:row.best_completed_at},improved:row.improved===1});
+// Keep ordinary/legacy leaderboard keys intact. A new daily edition gets its
+// own internal score key, so collection practice and later repetitions never
+// share a podium. Incoming level IDs still pass the catalog allowlist.
+function rankingScope(levelId,dailyDate,requireToday=true) {
+  if(dailyDate===undefined) return {key:levelId};
+  if(dailyLevel(dailyDate)?.id!==levelId || (requireToday && utcDate()!==dailyDate)) fail(409,'daily_closed');
+  const opensAt=Date.parse(dailyDate+'T00:00:00Z');
+  return {key:dailyDate<EXPERT_START?levelId:'daily:'+dailyDate+':'+levelId, opensAt,endsAt:opensAt+DAY,dailyDate};
+}
 async function startAttempt(request,ctx,env) {
   const user=await session(request,env);
-  const {levelId,revision}=await requestJson(request,['levelId','revision'],512);
+  const {levelId,revision,dailyDate}=await requestJson(request,['levelId','revision'],512,['dailyDate']);
   getLevel(levelId,revision);
+  const scope=rankingScope(levelId,dailyDate);
   await ratePair(env,'attempt-start',String(user.github_id),20,2000);
   const attemptId=randomToken();
+  // D1 can receive this statement after midnight even if the Worker admitted
+  // the HTTP request before it. Use the same SQL clock for admission and expiry.
+  const daily=dailyDate!==undefined;
+  const deadline=daily?`min(${NOW}+?,?)`:`${NOW}+?`;
+  const open=daily?` AND ${NOW}>=? AND ${NOW}<?`:'';
   const row=await first(env,`INSERT INTO attempts(attempt_hash,github_id,level_id,revision,started_at,expires_at)
-    SELECT ?,github_id,?,?,${NOW},${NOW}+? FROM sessions WHERE token_hash=? AND expires_at>${NOW}
-    RETURNING started_at,expires_at`,await hash(attemptId),levelId,revision,ATTEMPT_MS,user.tokenHash);
-  if(!row) fail(401,'sign_in_required');
-  return json({attemptId,startedAt:row.started_at,expiresAt:row.expires_at},201,ctx.origin);
+    SELECT ?,github_id,?,?,${NOW},${deadline} FROM sessions WHERE token_hash=? AND expires_at>${NOW}${open}
+    RETURNING started_at,expires_at`,await hash(attemptId),scope.key,revision,ATTEMPT_MS,...(daily?[scope.endsAt]:[]),
+    user.tokenHash,...(daily?[scope.opensAt,scope.endsAt]:[]));
+  if(!row) {
+    if(daily){await session(request,env);fail(409,'daily_closed');}
+    fail(401,'sign_in_required');
+  }
+  return json({attemptId,startedAt:row.started_at,expiresAt:row.expires_at,...(daily?{dailyDate}:{})},201,ctx.origin);
 }
 async function submit(request,ctx,env) {
   const user=await session(request,env);
-  const {levelId,revision,attemptId,moves,consent}=await requestJson(request,['levelId','revision','attemptId','moves','consent']);
-  const level=getLevel(levelId,revision);
+  const {levelId,revision,attemptId,moves,consent,dailyDate}=await requestJson(request,['levelId','revision','attemptId','moves','consent'],MAX_BODY,['dailyDate']);
+  const level=getLevel(levelId,revision), scope=rankingScope(levelId,dailyDate,false);
   if(consent!==true) fail(400,'consent_required');
   if(!validToken(attemptId)||typeof moves!=='string'||moves.length<1||moves.length>MAX_MOVES||!/^[UDLR]+$/.test(moves)) fail(400,'invalid_attempt');
   await ratePair(env,'submit',String(user.github_id),30,1500);
   const attemptHash=await hash(attemptId), sequenceHash=await hash(moves);
   const attempt=()=>first(env,`SELECT * FROM attempts WHERE attempt_hash=? AND github_id=? AND level_id=? AND revision=?`,
-    attemptHash,user.github_id,levelId,revision);
+    attemptHash,user.github_id,scope.key,revision);
   let row=await attempt();
-  if(!row||row.expires_at<=Date.now()) fail(404,'attempt_unknown_or_expired');
+  if(!row||row.expires_at<=Date.now()||(dailyDate!==undefined&&utcDate(row.started_at)!==dailyDate)) fail(404,'attempt_unknown_or_expired');
   if(row.completed_at!=null) {
     if(row.sequence_hash!==sequenceHash) fail(409,'attempt_already_completed');
     return json(resultFor(row),200,ctx.origin);
   }
+  const daily=dailyDate!==undefined;
+  if(daily&&utcDate()!==dailyDate) fail(409,'daily_closed');
   const verified=replay(level,moves);
   // Compare-and-set, server SQL time; trigger atomically updates all boards.
   await stmt(env,`UPDATE attempts SET completed_at=${NOW},elapsed_ms=${NOW}-started_at,expires_at=${NOW}+?,
       sequence_hash=?,login=(SELECT login FROM sessions WHERE token_hash=?),moves=?,pushes=?
     WHERE attempt_hash=? AND github_id=? AND level_id=? AND revision=? AND completed_at IS NULL
-      AND expires_at>${NOW} AND started_at<=${NOW}
+      AND expires_at>${NOW} AND started_at<=${NOW}${daily?` AND ${NOW}<?`:''}
       AND EXISTS(SELECT 1 FROM sessions WHERE token_hash=? AND github_id=? AND expires_at>${NOW})`,
-    RETRY_MS,sequenceHash,user.tokenHash,verified.moves,verified.pushes,attemptHash,user.github_id,levelId,revision,user.tokenHash,user.github_id).run();
+    RETRY_MS,sequenceHash,user.tokenHash,verified.moves,verified.pushes,attemptHash,user.github_id,scope.key,revision,...(daily?[scope.endsAt]:[]),user.tokenHash,user.github_id).run();
   row=await attempt();
   if(!row||row.completed_at==null||row.expires_at<=Date.now()) fail(409,'attempt_not_accepted');
   if(row.sequence_hash!==sequenceHash) fail(409,'attempt_already_completed');
   return json(resultFor(row),200,ctx.origin);
 }
 async function leaderboard(request,url,ctx,env) {
-  const params=query(url,['levelId','revision'],['category']);
+  const params=query(url,['levelId','revision'],['category','dailyDate']);
   const levelId=params.get('levelId'), revision=params.get('revision'), category=params.get('category')??'moves';
   getLevel(levelId,revision);
+  const dailyDate=params.get('dailyDate')??undefined,scope=rankingScope(levelId,dailyDate);
   if(!Object.hasOwn(ORDERINGS,category)) fail(400,'invalid_category');
   await publicRate(request,env);
   let user=null;
@@ -387,7 +410,7 @@ async function leaderboard(request,url,ctx,env) {
     if(!ctx.origin) fail(403,'origin_required');
     user=await session(request,env);
   }
-  const key=[levelId,revision,category];
+  const key=[scope.key,revision,category];
   const ordering=ORDERINGS[category];
   const cols='p.login,s.moves,s.pushes,s.elapsed_ms,s.completed_at';
   const from='FROM best_scores s JOIN players p ON p.github_id=s.github_id WHERE s.level_id=? AND s.revision=? AND s.category=?';
@@ -396,7 +419,7 @@ async function leaderboard(request,url,ctx,env) {
   const statements=[
     stmt(env,`SELECT ${cols} ${from} ORDER BY ${ordering} LIMIT 50`,...key),
     stmt(env,`SELECT ${cols} FROM first_scores s JOIN players p ON p.github_id=s.github_id
-      WHERE s.level_id=? AND s.revision=? ORDER BY s.seq LIMIT 1`,levelId,revision),
+      WHERE s.level_id=? AND s.revision=? ORDER BY s.seq LIMIT 1`,scope.key,revision),
     stmt(env,'SELECT COUNT(*) AS n FROM best_scores WHERE level_id=? AND revision=? AND category=?',...key),
   ];
   if(user) {
@@ -411,7 +434,7 @@ async function leaderboard(request,url,ctx,env) {
   }
   const [top,firstRow,total,personal]=await env.DB.batch(statements);
   const firstSolver=firstRow.results[0],mine=personal?.results[0];
-  return json({levelId,revision,category,entries:top.results.map((row,index)=>({rank:index+1,...publicScore(row)})),
+  return json({levelId,revision,category,...(dailyDate!==undefined?{dailyDate}:{}),entries:top.results.map((row,index)=>({rank:index+1,...publicScore(row)})),
     firstSolver:firstSolver?publicScore(firstSolver):null,totalPlayers:total.results[0].n,myEntry:mine?{rank:mine.rank,...publicScore(mine)}:null},200,ctx.origin);
 }
 async function deleteScores(request,ctx,env) {
@@ -456,11 +479,14 @@ export default {
       if(['/auth/github','/auth/callback','/api/session/exchange'].includes(url.pathname)) requireOAuth(env);
       if(url.pathname==='/auth/github'&&request.method==='GET') return await authStart(request,url,ctx,env);
       if(url.pathname==='/auth/callback'&&request.method==='GET') return await authCallback(request,url,ctx,env);
+      if(url.pathname==='/api/daily'&&request.method==='GET') {
+        query(url,[]);return json(dailyInfo(),200,origin);
+      }
       if(url.pathname==='/api/leaderboard'&&request.method==='GET') {
         // A public read may be made without an Origin (e.g. direct link).
         return await leaderboard(request,url,{...ctx,origin},env);
       }
-      const route=url.pathname==='/api/leaderboard'?['GET']:Object.hasOwn(routes,url.pathname)?routes[url.pathname]:null;
+      const route=['/api/daily','/api/leaderboard'].includes(url.pathname)?['GET']:Object.hasOwn(routes,url.pathname)?routes[url.pathname]:null;
       if(!route) fail(404,'not_found');
       if(!origin) fail(403,'origin_required');
       if(request.method==='OPTIONS') {

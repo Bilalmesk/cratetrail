@@ -1,5 +1,6 @@
 // Portable saves contain practice history only. Ranking credentials are deliberately separate.
 import {levels,catalogRevision} from './levels.js';
+import {dailyLevel,legacyDailyLevel} from './daily.js';
 import {parseLevel,move,isSolved} from './engine.js';
 export const fileLimit=6*1024*1024;
 const byId=new Map(levels.map(l=>[l.id,l]));
@@ -20,7 +21,14 @@ export function normalizeName(name){
 function dayId(date){
  ensure(typeof date==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(date));
  const ms=Date.parse(date+'T00:00:00Z');ensure(Number.isFinite(ms)&&new Date(ms).toISOString().slice(0,10)===date);
- return levels[((Math.floor(ms/86400000)%levels.length)+levels.length)%levels.length].id;
+ return ms;
+}
+// A previously advertised board is valid for local playback; only the live server day can be ranked.
+export function dailyBoardMatches(day,id){
+ try{dayId(day);return dailyLevel(day)?.id===id||legacyDailyLevel(day)?.id===id;}catch{return false;}
+}
+export function dailyScoreMatches(key,id){
+ const [day,board,...extra]=String(key).split(':');return !extra.length&&(!board||board===id)&&dailyBoardMatches(day,id);
 }
 function score(v){ensure(Number.isSafeInteger(v.pushes)&&v.pushes>0&&Number.isSafeInteger(v.moves)&&v.moves>=v.pushes&&v.moves<=30000&&finite(v.ms));return {moves:v.moves,pushes:v.pushes,ms:v.ms};}
 function map(v,max){ensure(object(v));const entries=Object.entries(v);ensure(entries.length<=max);return entries;}
@@ -42,14 +50,14 @@ export async function parseSave(text){
  ensure(typeof text==='string'&&text.length<=fileLimit&&new TextEncoder().encode(text).length<=fileLimit,'Choose a CrateTrail save smaller than 6 MiB.');
  const e=JSON.parse(text);keys(e,['format','version','catalogRevision','progress']);ensure(e.format==='cratetrail-save'&&e.version===1,'This is not a supported CrateTrail save.');ensure(e.catalogRevision===catalogRevision,'This save uses a different puzzle catalog.');
  const p=e.progress;keys(p,['nickname','active','runs','completed','daily','settings']);const nickname=normalizeName(p.nickname);
- keys(p.active,['levelId','date']);const {levelId,date}=p.active;ensure(byId.has(levelId)&&(date===null||dayId(date)===levelId));
+ keys(p.active,['levelId','date']);const {levelId,date}=p.active;ensure(byId.has(levelId)&&(date===null||dailyBoardMatches(date,levelId)));
  keys(p.settings,['theme','motion','timer']);ensure(['light','dark'].includes(p.settings.theme)&&typeof p.settings.timer==='boolean'&&typeof p.settings.motion==='boolean');
  const out={nickname,active:{levelId,date},runs:{},completed:{},daily:{},settings:{...p.settings}};
  for(const [id,v] of map(p.completed,levels.length)){ensure(byId.has(id));keys(v,['moves','pushes','ms']);out.completed[id]=score(v);}
- for(const [day,v] of map(p.daily,36525)){keys(v,['levelId','moves','pushes','ms']);ensure(dayId(day)===v.levelId);out.daily[day]={...score(v),levelId:v.levelId};}
+ for(const [day,v] of map(p.daily,36525)){keys(v,['levelId','moves','pushes','ms']);ensure(dailyScoreMatches(day,v.levelId));out.daily[day]={...score(v),levelId:v.levelId};}
  let budget=0;
  for(const [key,v] of map(p.runs,160)){
-  let level=byId.get(key);if(!level){const a=key.split(':');ensure(a.length===3&&a[0]==='daily'&&dayId(a[1])===a[2]);level=byId.get(a[2]);}
+  let level=byId.get(key);if(!level){const a=key.split(':');ensure(a.length===3&&a[0]==='daily'&&dailyBoardMatches(a[1],a[2]));level=byId.get(a[2]);}
   keys(v,['revision','route','ms']);ensure(v.revision===level.revision,'A saved trail uses a different puzzle revision.');
   ensure(finite(v.ms)&&typeof v.route==='string'&&v.route.length<=30000&&/^[UDLR]*$/.test(v.route));
   let state=parseLevel(level.rows);

@@ -1,6 +1,7 @@
 import { parseLevel, move, isSolved, positionKey } from './engine.js';
 import { levels, packs } from './levels.js';
-import {parseSave,serializeSave,fileLimit,normalizeName} from './profile.js';
+import {parseSave,serializeSave,fileLimit,normalizeName,dailyBoardMatches,dailyScoreMatches} from './profile.js';
+import {createDispatchClock} from './dispatch-clock.js';
 
 const $ = id => document.getElementById(id);
 const storageKey = 'cratetrail.progress.v1';
@@ -12,13 +13,14 @@ const icons = ['◇','▣','◈','✳','◒','⬡','◆','□'];
 const byId = new Map(levels.map(l => [l.id,l]));
 const packLevels = new Map(packs.map(p => [p.id,levels.filter(l=>l.pack===p.id)]));
 const defaults = () => ({nickname:'',completed:{},daily:{},runs:{},active:{levelId:levels[0].id,date:null},settings:{theme:'dark',timer:true,motion:false}});
-const validDate = s => typeof s==='string' && /^\d{4}-\d{2}-\d{2}$/.test(s) && Number.isFinite(Date.parse(s+'T00:00:00Z')) && new Date(s+'T00:00:00Z').toISOString().slice(0,10)===s;
-const today = () => new Date().toISOString().slice(0,10);
 const keyOf = (id,date) => date ? 'daily:'+date+':'+id : id;
-const dateLevel = date => {
-  const day=Math.floor(Date.parse(date+'T00:00:00Z')/86400000);
-  return levels[((day%levels.length)+levels.length)%levels.length];
-};
+const dispatchClock=createDispatchClock();
+const inviteKey='cratetrail.dispatch.invited.v1';
+let dispatchGeneration=0,dispatchPending=false,dispatchFailed=false;
+function dailyScopeValid(){return !date||dispatchClock.same(level,date);}
+function dailyAuthExpired(){return !!date&&!!dispatchClock.current()&&!dailyScopeValid();}
+function dailyBest(){const value=data.daily[date]?.levelId===level.id?data.daily[date]:data.daily[date+':'+level.id];return value?.levelId===level.id?value:undefined;}
+function storeDailyBest(now){const key=data.daily[date]&&data.daily[date].levelId!==level.id?date+':'+level.id:date;data.daily[key]={...now,levelId:level.id};}
 const number = (value,max=Number.MAX_SAFE_INTEGER) => typeof value==='number' && Number.isFinite(value) && value>=0 && value<=max;
 const scoreValid = o => o && number(o.moves) && Number.isInteger(o.moves) && number(o.pushes) && Number.isInteger(o.pushes) && o.pushes<=o.moves && number(o.ms);
 let lastStored=null;
@@ -29,18 +31,18 @@ function loadData() {
     const raw=JSON.parse(lastStored||'null');
     if (!raw || typeof raw!=='object') return d;
     for (const [id,val] of Object.entries(raw.completed||{})) if(byId.has(id)&&scoreValid(val)) d.completed[id]=val;
-    for (const [date,val] of Object.entries(raw.daily||{})) if(validDate(date)&&scoreValid(val)&&byId.has(val.levelId)&&dateLevel(date).id===val.levelId) d.daily[date]=val;
+    for (const [date,val] of Object.entries(raw.daily||{})) if(scoreValid(val)&&byId.has(val.levelId)&&dailyScoreMatches(date,val.levelId)) d.daily[date]=val;
     for (const [key,val] of Object.entries(raw.runs||{})) {
       if(!val||typeof val.route!=='string'||!/^[UDLR]*$/.test(val.route)||val.route.length>30000||!number(val.ms))continue;
       if (!byId.has(key)) {
         const match=key.match(/^daily:(\d{4}-\d{2}-\d{2}):(.+)$/);
-        if (!match||!validDate(match[1])||dateLevel(match[1]).id!==match[2]) continue;
+        if (!match||!dailyBoardMatches(match[1],match[2])) continue;
       }
-      d.runs[key]={route:val.route,ms:val.ms,revision:typeof val.revision==='string'?val.revision:null};
+      d.runs[key]={route:val.route,ms:val.ms,revision:typeof val.revision==='string'?val.revision:null,...(val.practiceOnly===true?{practiceOnly:true}:{})};
     }
     try {d.nickname=normalizeName(raw.nickname||'');} catch {}
     const a=raw.active;
-    if(a&&byId.has(a.levelId)&&(!a.date||(validDate(a.date)&&dateLevel(a.date).id===a.levelId))) d.active={levelId:a.levelId,date:a.date||null};
+    if(a&&byId.has(a.levelId)&&(!a.date||(dailyBoardMatches(a.date,a.levelId)))) d.active={levelId:a.levelId,date:a.date||null};
     if(raw.settings?.theme==='light') d.settings.theme='light';
     if(typeof raw.settings?.timer==='boolean') d.settings.timer=raw.settings.timer;
     if(typeof raw.settings?.motion==='boolean') d.settings.motion=raw.settings.motion;
@@ -48,11 +50,13 @@ function loadData() {
   return d;
 }
 let data = loadData(), storageWarned=false, level, date=null, state, route=[], historyStates=[], elapsed=0, startedAt=null;
+const firstGuest=lastStored===null;
 let tileNodes=new Map(), hintTarget=null, pointer=null, toastTimeout=null, focusBefore=null;
 const modalOpen=()=>!!document.querySelector("dialog[open]");
 const isPaused=()=>$("pause-dialog").open;
 let session={user:null, token:null, connected:false, error:null}, leaderboardEpoch=0, submittedKey=null;
 let rankedAttempt=null, rankedPending=false, rankedEpoch=0, scorePending=false;
+let practiceOnly=false, boardMetric='time', savedFinish=null, guestFlight=null, finishEpoch=0;
 let apiOrigin=null;
 try {
   const config=document.querySelector('meta[name="cratetrail-api"]')?.content.trim();
@@ -86,7 +90,7 @@ function resumeClock() { if(!isPaused()&&!document.hidden&&!modalOpen()&&route.l
 function saveAttempt() {
   if(!level||!state)return;
   data.active={levelId:level.id,date};
-  data.runs[keyOf(level.id,date)]={route:route.join(''),ms:timeMs(),revision:level.revision||null};
+  data.runs[keyOf(level.id,date)]={route:route.join(''),ms:timeMs(),revision:level.revision||null,...(practiceOnly||rankedAttempt||rankedPending?{practiceOnly:true}:{})};
   // Keep bounded saved attempts. Completion records remain independently.
   const keys=Object.keys(data.runs);
   if(keys.length>160) {
@@ -154,7 +158,9 @@ function importTrail(restart){
  const next=restart?{...saved,runs:{...saved.runs,[key]:{...saved.runs[key],route:'',ms:0}}}:saved;
  // Commit the single complete record before changing the live game or ranked attempt.
  const json=JSON.stringify(next);localStorage.setItem(storageKey,json);lastStored=json;data=next;
- cancelRanked();stopClock();clearPreview();closeAll();applySettings();openLevel(byId.get(data.active.levelId),data.active.date,{saveOld:false});if(data.active.date)$('daily-date').value=data.active.date;
+ // Importing never turns a private route into an online entry, even if replay starts at zero.
+ for(const run of Object.values(data.runs))run.practiceOnly=true;
+ cancelRanked();stopClock();clearPreview();closeAll();applySettings();openLevel(byId.get(data.active.levelId),data.active.date,{saveOld:false});
  updateOnline();notify(restart?'Imported. Replaying this trail from the start.':'Trail restored. Continue from your saved position.');
  }catch{clearPreview();status('Could not replace progress: storage changed or is unavailable. Reopen your save to try again.');}
 }
@@ -258,15 +264,15 @@ function resetHint(){hintTarget=null;$('hint-message').hidden=true;$('hint-messa
 function openLevel(l,dateValue=null,{saveOld=true,reset=false}={}) {
   if(!l)return;
   if(saveOld) { stopClock();saveAttempt(); }
-  rankedEpoch++;rankedAttempt=null;rankedPending=false;scorePending=false;
+  rankedEpoch++;rankedAttempt=null;rankedPending=false;scorePending=false;clearFinish();
   date=dateValue;level=l;startedAt=null;submittedKey=null;refreshRankBanner();
   const saved=reset?null:data.runs[keyOf(l.id,date)];
   const attempt=(saved&&(!saved.revision||saved.revision===(l.revision||null)))?saved:null;
   const restored=replay(l,attempt?.route||'');
-  state=restored.state;route=restored.route;historyStates=restored.history;
+  state=restored.state;route=restored.route;historyStates=restored.history;practiceOnly=!!attempt?.practiceOnly||!!route.length;
   elapsed=attempt&&restored.route.join('')===attempt.route?attempt.ms:0;
   resetHint();
-  buildBoard();
+  updateOnline();buildBoard();
   renderHeader();
   render();
   renderCollections();
@@ -275,11 +281,11 @@ function openLevel(l,dateValue=null,{saveOld=true,reset=false}={}) {
 }
 function renderHeader() {
   const p=packFor(), list=packLevels.get(level.pack)||[], n=list.findIndex(l=>l.id===level.id)+1;
-  $('level-kicker').textContent=date?'Daily trail · '+date:(p?.name||'Collection')+' · '+n+' / '+list.length;
+  $('level-kicker').textContent=date?(dailyScopeValid()?'Daily Dispatch':'Daily practice')+' · '+date:(p?.name||'Collection')+' · '+n+' / '+list.length;
   $('level-title').textContent=level.title||'Puzzle '+n;
-  const best=date?data.daily[date]:data.completed[level.id];
-  const intro=date?'Daily puzzle. Rankings compare this level, not the date.':p?.description||'Push every crate onto a marked target.';
-  $('level-description').textContent=intro+(best?' Local best: '+best.pushes+' pushes · '+best.moves+' moves.':'');
+  const best=date?dailyBest():data.completed[level.id];
+  const intro=date?(dailyScopeValid()?'Today’s challenge · closes at midnight UTC.':'Saved daily trail · private practice only unless today’s dispatch is confirmed.') :p?.description||'Push every crate onto a marked target.';
+  $('level-description').textContent=intro+(best?' You’ve cleared this trail.':'');
   $('level-position').textContent=date?'Daily':n+' / '+list.length;
   $('board-size').textContent=state.width+' × '+state.height;
 }
@@ -324,11 +330,15 @@ function render() {
 }
 function step(dir) {
   if(isPaused()||modalOpen()||rankedPending||!state||isSolved(state)||!delta[dir])return;
-  if(rankedAttempt&&Date.now()>=rankedAttempt.expiresAt)cancelRanked('Ranked attempt expired. Continue locally or start a new ranked run.');
+  if(rankedAttempt&&(performance.now()>=rankedAttempt.until||dailyAuthExpired()))cancelRanked('This ranked attempt ended. Your trail continues as practice.');
   const next=move(state,dir);
   if(next===state){
     $('board-feedback').textContent='That way is blocked. Try another route.';
     return;
+  }
+  if(!rankedAttempt&&!practiceOnly&&!route.length&&apiOrigin&&level.revision){
+    if(dailyScopeValid()){void startRankedRun({first:dir});return;}
+    practiceOnly=true;updateOnline();notify('This daily could not be verified for today. This run is practice.');
   }
   if(route.length>=30000){notify('This attempt has reached its move limit. Undo or restart.');return;}
   resetHint();
@@ -348,7 +358,7 @@ function undo() {
 }
 function restart() {
   if(!level||rankedPending)return;
-  if(rankedAttempt&&!isSolved(state)){void startRankedRun(true);return;}
+  if(rankedAttempt&&!isSolved(state)){void startRankedRun({restart:true});return;}
   closeAll();stopClock();
   openLevel(level,date,{reset:true,saveOld:false});
   $('board-feedback').textContent='A fresh start. Make your first move.';
@@ -357,12 +367,12 @@ function scoreBetter(old,now) {
   return !old||now.pushes<old.pushes||(now.pushes===old.pushes&&now.moves<old.moves)||(now.pushes===old.pushes&&now.moves===old.moves&&now.ms<old.ms);
 }
 function recordWin() {
-  const previous=date?data.daily[date]:data.completed[level.id];
+  const previous=date?dailyBest():data.completed[level.id];
   const now={moves:state.moves,pushes:state.pushes,ms:Math.round(timeMs())};
   if(date){
-    if(scoreBetter(data.daily[date],now))data.daily[date]={...now,levelId:level.id};
+    if(scoreBetter(previous,now))storeDailyBest(now);
   }else if(scoreBetter(data.completed[level.id],now))data.completed[level.id]=now;
-  $('victory-copy').textContent=!previous?'First clear on this trail. Your local best is saved.':scoreBetter(previous,now)?'New local best! Previous: '+previous.pushes+' pushes · '+previous.moves+' moves · '+timeText(previous.ms)+'.':'Trail cleared again. Your earlier local best is kept.';
+  $('victory-copy').textContent=rankedAttempt?'All targets covered. Checking your finish with the world board.':'All targets covered. Your progress is saved; this practice run is not ranked.';
   writeData();renderCollections();renderHeader();
 }
 function showVictory() {
@@ -377,7 +387,7 @@ function showVictory() {
 }
 function hint(){
   if(isSolved(state)||isPaused()||modalOpen()||rankedPending)return;
-  if(rankedAttempt)cancelRanked('Guide used. This attempt now continues as guest, not ranked.');
+  if(rankedAttempt||!practiceOnly){cancelRanked('Guide used. This run continues as practice.');saveAttempt();}
   const guide=typeof level.solution==='string'?level.solution:Array.isArray(level.solution)?level.solution.join(''):'';
   let guideState=parseLevel(level.rows), found=-1;
   const current=()=>guideState.player.x===state.player.x&&guideState.player.y===state.player.y&&guideState.crates.size===state.crates.size&&[...guideState.crates].every(k=>state.crates.has(k));
@@ -413,9 +423,15 @@ function renderCollections() {
     b.addEventListener('click',()=>openPicker(p.id));$('pack-list').append(b);
   });
 }
-function fillLevelGrid(packId) {
+let pickerPage=0,pickerPack=null;
+const pageSize=24;
+function fillLevelGrid(packId,page=null) {
   const p=packLevels.get(packId)||[];const grid=$('level-grid');grid.replaceChildren();
-  p.forEach((l,i)=>{
+  const anchor=Math.max(0,p.findIndex(l=>normalAvailable(l)&&!data.completed[l.id]));
+  pickerPage=Math.max(0,Math.min(Math.ceil(p.length/pageSize)-1,page??Math.floor(anchor/pageSize)));pickerPack=packId;
+  const start=pickerPage*pageSize,end=Math.min(p.length,start+pageSize);
+  $('picker-prev').disabled=pickerPage===0;$('picker-next').disabled=end===p.length;$('picker-range').textContent=(start+1)+'–'+end+' / '+p.length;
+  p.slice(start,end).forEach((l,j)=>{const i=start+j;
     const b=document.createElement('button');b.textContent=i+1;
     b.disabled=!normalAvailable(l);
     b.className=(data.completed[l.id]?'completed ':'')+(!date&&l.id===level.id?'current':'');
@@ -429,9 +445,47 @@ function openPicker(packId=level.pack) {
   for(const p of packs){const o=document.createElement('option');o.value=p.id;o.textContent=p.name;select.append(o);}
   select.value=packId;fillLevelGrid(select.value);openDialog($('levels-dialog'));
 }
-function selectDaily(value=today()) {
-  if(!validDate(value)){notify('Choose a valid date.');return;}
-  const daily=dateLevel(value);openLevel(daily,value);$('daily-date').value=value;
+function paintDispatch(){
+  const r=dispatchClock.current();const puzzle=r&&byId.get(r.levelId);
+  $('dispatch-play').disabled=!puzzle;$('dispatch-facts').hidden=!puzzle;
+  $('dispatch-retry').hidden=!!puzzle||dispatchPending;
+  $('daily-summary').textContent=puzzle?'Open until 00:00 UTC · '+r.date:'One challenge, one UTC day.';
+  if(!puzzle){
+    $('dispatch-title').textContent='Your next challenge awaits.';
+    $('dispatch-copy').textContent=dispatchFailed?'Today’s dispatch could not be confirmed. Keep playing your ordinary trails or retry when online.':'Checking today’s challenge with the dispatch service. Your ordinary trails remain available.';
+    return;
+  }
+  const secs=Math.max(0,Math.floor(r.remaining/1000));
+  $('dispatch-title').textContent=puzzle.title;
+  $('dispatch-copy').textContent='The '+r.date+' UTC challenge. Every crate counts. Play today before the dispatch closes.';
+  $('dispatch-difficulty').textContent=r.mode==='expert'?'Expert · '+puzzle.optimalPushes+'+ pushes':'Today’s trail';
+  $('dispatch-countdown').textContent=[Math.floor(secs/3600),Math.floor(secs/60)%60,secs%60].map(n=>String(n).padStart(2,'0')).join(':');
+}
+function invalidateDispatch(){dispatchGeneration++;dispatchPending=false;dispatchFailed=false;dispatchClock.clear();paintDispatch();if(level)renderHeader();}
+async function refreshDispatch(){
+  if(dispatchPending||dispatchClock.current())return;
+  if(!apiOrigin){dispatchFailed=true;paintDispatch();return;}
+  const gen=++dispatchGeneration;dispatchPending=true;dispatchFailed=false;paintDispatch();const sent=performance.now();
+  try{const r=await api('/api/daily');if(gen!==dispatchGeneration)return;if(!dispatchClock.accept(r,sent))throw Error('Invalid daily receipt');}
+  catch{if(gen===dispatchGeneration){dispatchClock.clear();dispatchFailed=true;}}
+  finally{if(gen===dispatchGeneration){dispatchPending=false;updateDispatchDay();}}
+}
+function updateDispatchDay(){
+  paintDispatch();
+  if(level&&date&&dailyAuthExpired()){
+    // An authoritative *different* day may end the active online attempt, never the local route.
+    if(rankedAttempt&&!isSolved(state))cancelRanked('This daily dispatch has closed. Your saved trail remains playable privately.');
+  }
+  if(level&&date)renderHeader();
+  if(!dispatchClock.current()&&!dispatchPending&&!dispatchFailed)void refreshDispatch();
+}
+function showDispatch(){openDialog($('dispatch-dialog'));paintDispatch();void refreshDispatch();}
+function playDispatch(){
+  const r=dispatchClock.current();if(!r){paintDispatch();void refreshDispatch();return;}
+  const puzzle=byId.get(r.levelId);if(!puzzle||puzzle.revision!==r.revision)return;
+  closeDialog($('dispatch-dialog'));
+  if(date!==r.date||level.id!==puzzle.id)openLevel(puzzle,r.date);
+  requestAnimationFrame(()=>$('game').focus({preventScroll:true}));
 }
 function applySettings() {
   document.documentElement.dataset.theme=data.settings.theme;
@@ -463,15 +517,15 @@ for(const d of document.querySelectorAll('dialog')) {
 function pause(){if(!isPaused()){$('pause-dialog').querySelector('.modal-text').textContent=rankedAttempt?'Local timer paused. The global server clock keeps running until submission.':'Your progress is safe. The timer is stopped.';openDialog($('pause-dialog'));render();}}
 function resume(){closeDialog($('pause-dialog'));render();}
 
-async function api(path,{method='GET',body,auth=false}={}) {
+async function api(path,{method='GET',body,auth=false,timeout=12000}={}) {
   if(!apiOrigin)throw Error('Service unavailable');
   const headers={'Accept':'application/json'};
   if(body!==undefined)headers['Content-Type']='application/json';
   const bearer=typeof auth==='string'?auth:auth?session.token:null;if(bearer)headers.Authorization='Bearer '+bearer;
-  const controller=new AbortController(), deadline=setTimeout(()=>controller.abort(),12000);
+  const controller=new AbortController(), deadline=setTimeout(()=>controller.abort(),timeout);
   try{
     const res=await fetch(apiOrigin+path,{method,headers,body:body===undefined?undefined:JSON.stringify(body),credentials:'omit',redirect:'error',cache:'no-store',referrerPolicy:'no-referrer',signal:controller.signal});
-    if(!res.ok){const e=Error('Request failed');e.status=res.status;throw e;}
+    if(!res.ok){const e=Error('Request failed');e.status=res.status;try{e.code=(await res.json()).error;}catch{}throw e;}
     return await res.json();
   }finally{clearTimeout(deadline);}
 }
@@ -490,9 +544,11 @@ function acceptGuest(r){
  setToken(r.token);session={token:r.token,user:r.user,connected:true,error:null};updateOnline();
 }
 function updateOnline(){
- $('account-status').textContent=(data.nickname||'Guest')+' · practice';
+ $('account-status').textContent=(session.user?.login||data.nickname||'Guest')+' · '+(rankedAttempt?'ranked':practiceOnly||!apiOrigin?'practice':'world play');
+ $('practice-only').disabled=practiceOnly||!apiOrigin||!!rankedAttempt||rankedPending;
+ $('practice-only').textContent=practiceOnly||!apiOrigin?'Private practice':'Play privately instead';
  const pending=!!readPendingRestore();
- $('ranked-start-panel').hidden=!apiOrigin||typeof level?.revision!=='string'||!session.connected||pending||restoreBusy;
+ $('ranked-start-panel').hidden=!apiOrigin||typeof level?.revision!=='string'||!dailyScopeValid()||pending||restoreBusy;
  $('delete-scores-btn').hidden=!session.user||!session.token||pending||restoreBusy;
  $('public-name').textContent=session.user?.login||data.nickname||'Guest';
  $('transfer-panel').hidden=!apiOrigin;$('transfer-export').disabled=!session.user||!session.token||pending||restoreBusy;
@@ -504,7 +560,7 @@ let initializing;
 async function checkSession(){
  const token=currentToken();
  if(!apiOrigin||readPendingRestore()||!token){session.token=null;session.user=null;updateOnline();return;}
- if(token!==session.token){session.token=null;session.user=null;cancelRanked();}
+ if(token!==session.token){if(session.token&&rankedAttempt)cancelRanked();session.token=null;session.user=null;}
  updateOnline();
  try{const r=await api('/api/session',{auth:token});if(!guestUser(r.user))throw Error('Invalid guest');
  if(token===currentToken()&&!readPendingRestore())session={token,user:r.user,connected:true,error:null};
@@ -520,14 +576,20 @@ async function initOnline(){
  }else await checkSession();
 }
 async function ensureGuest(){
- await initializing;
- if(readPendingRestore()||restoreBusy)throw Error('A ranking transfer is pending.');
- if(currentToken()!==session.token)await checkSession();
- if(readPendingRestore()||restoreBusy)throw Error('A ranking transfer is pending.');
- if(session.token&&session.user)return;
- if(currentToken())throw Error('Saved identity could not be verified. Retry before starting a ranked run.');
- // Called only after explicit consent to rankings. Playing itself does not use the API.
- acceptGuest(await api('/api/guest',{method:'POST',body:data.nickname?{nickname:data.nickname}:{}}));
+ if(guestFlight)return guestFlight;
+ const obtain=async()=>{
+   await initializing;
+   if(readPendingRestore()||restoreBusy)throw Error('A ranking transfer is pending.');
+   if(currentToken()!==session.token)await checkSession();
+   if(readPendingRestore()||restoreBusy)throw Error('A ranking transfer is pending.');
+   if(session.token&&session.user)return;
+   if(currentToken())throw Error('Saved identity could not be verified.');
+   const r=await api('/api/guest',{method:'POST',body:data.nickname?{nickname:data.nickname}:{}});
+   if(readPendingRestore()||restoreBusy||currentToken())throw Error('Ranking identity changed.');
+   acceptGuest(r);
+ };
+ guestFlight=(navigator.locks?.request?navigator.locks.request(restoreKey,obtain):obtain()).finally(()=>{guestFlight=null;});
+ return guestFlight;
 }
 function refreshRankBanner(){
   const banner=$('rank-banner');
@@ -536,36 +598,36 @@ function refreshRankBanner(){
   $('rank-message').textContent=rankedPending?'Waiting for verified ranked start…':(state&&isSolved(state))?'Ranked replay complete.':'Ranked run · server clock continues through pauses.';
 }
 function cancelRanked(message){
-  rankedEpoch++;rankedAttempt=null;rankedPending=false;scorePending=false;refreshRankBanner();
-  updateScoreButton();if(message)notify(message);
+  rankedEpoch++;rankedAttempt=null;rankedPending=false;scorePending=false;practiceOnly=true;clearFinish();updateOnline();
+  if(message)notify(message);
 }
-async function startRankedRun(restarting=false){
-  if(!apiOrigin||!level.revision||rankedPending)return;
-  const l=level, runDate=date, epoch=++rankedEpoch;
-  rankedAttempt=null;rankedPending=true;stopClock();refreshRankBanner();
-  $('ranked-start-btn').disabled=true;
+async function startRankedRun({first=null,restart=false}={}){
+  if(!apiOrigin||!level.revision||rankedPending||!dailyScopeValid())return;
+  const l=level,runDate=date,epoch=++rankedEpoch,fromBoard=!first&&!restart;
+  const current=()=>epoch===rankedEpoch&&level===l&&runDate===date;
+  const deliberate=()=>fromBoard?$('leaderboard-dialog').open:!modalOpen()&&!document.hidden;
+  rankedAttempt=null;rankedPending=true;stopClock();saveAttempt();updateOnline();$('ranked-start-btn').disabled=true;
   try{
-    await ensureGuest();if(epoch!==rankedEpoch||(!restarting&&!$('leaderboard-dialog').open))return;
+    await ensureGuest();if(!current()||!deliberate()||dailyAuthExpired())return;
     const capturedToken=session.token;
-    const r=await api('/api/attempts/start',{method:'POST',auth:true,body:{levelId:l.id,revision:l.revision}});
-    if(typeof r.attemptId!=='string'||r.attemptId.length>200||!Number.isSafeInteger(r.startedAt)||!Number.isSafeInteger(r.expiresAt)||r.expiresAt<=r.startedAt)throw Error('invalid attempt');
-    if(epoch!==rankedEpoch||level.id!==l.id||runDate!==date||capturedToken!==session.token||(!restarting&&!$('leaderboard-dialog').open))return;
-    closeAll();
-    openLevel(l,runDate,{reset:true});
-    rankedAttempt={id:r.attemptId,levelId:l.id,revision:l.revision,startedAt:r.startedAt,expiresAt:r.expiresAt};
-    rankedPending=false;refreshRankBanner();updateScoreButton();
-    notify('Ranked run started. The server clock is running.');
-  }catch{
-    if(epoch===rankedEpoch){rankedPending=false;rankedAttempt=null;refreshRankBanner();resumeClock();notify('Could not start a ranked run. Your local puzzle is still available.');}
-  }finally{
-    if(epoch===rankedEpoch&&rankedPending){rankedPending=false;refreshRankBanner();resumeClock();}
-    $('ranked-start-btn').disabled=false;
-  }
+    const r=await api('/api/attempts/start',{method:'POST',auth:capturedToken,body:{levelId:l.id,revision:l.revision,...(runDate?{dailyDate:runDate}:{})}});
+    if(typeof r.attemptId!=='string'||!r.attemptId||r.attemptId.length>200||!Number.isSafeInteger(r.startedAt)||!Number.isSafeInteger(r.expiresAt)||r.expiresAt<=r.startedAt||(runDate&&r.dailyDate!==runDate))throw Error('invalid attempt');
+    if(!current()||!deliberate()||dailyAuthExpired()||capturedToken!==session.token||capturedToken!==currentToken())return;
+    if(!first){closeAll();openLevel(l,runDate,{reset:true});} // Explicit fresh starts reset; first movement never does.
+    rankedPending=false;practiceOnly=false;rankedAttempt={id:r.attemptId,levelId:l.id,revision:l.revision,date:runDate,token:capturedToken,until:performance.now()+r.expiresAt-r.startedAt};
+    saveAttempt();updateOnline();if(first)step(first);else notify('World run started. The server clock is running.');
+  }catch(e){
+    if(current()){rankedPending=false;rankedAttempt=null;practiceOnly=true;updateOnline();resumeClock();saveAttempt();
+      if(e.status===409&&runDate){invalidateDispatch();void refreshDispatch();}
+      notify('World timing was unavailable. This run is private practice; restart to try ranking again.');
+      if(first&&deliberate())step(first);
+    }
+  }finally{if(current()&&rankedPending){rankedPending=false;updateOnline();resumeClock();} $('ranked-start-btn').disabled=false;}
 }
 function resultValid(r){
   return r&&displayName(r.login)&&Number.isSafeInteger(r.moves)&&r.moves>=0&&Number.isSafeInteger(r.pushes)&&r.pushes>=0&&r.pushes<=r.moves&&Number.isSafeInteger(r.elapsedMs)&&r.elapsedMs>=0;
 }
-function globalTime(ms){const x=Math.max(0,Math.floor(ms/1000));return Math.floor(x/60)+':'+String(x%60).padStart(2,'0')+'.'+String(Math.floor(ms%1000/10)).padStart(2,'0');}
+function globalTime(ms){const x=Math.max(0,Math.floor(ms/1000));return Math.floor(x/60)+':'+String(x%60).padStart(2,'0')+'.'+String(ms%1000).padStart(3,'0');}
 // Completion dates come from accepted server submissions, never the local timer.
 function completionDate(ms){
   if(Number.isSafeInteger(ms)&&ms>=0){
@@ -590,72 +652,121 @@ function updateScoreButton(){
 }
 async function submitScore(){
   if(!rankedAttempt||scorePending||!session.user||!session.token||!isSolved(state)||rankedAttempt.levelId!==level.id||rankedAttempt.revision!==level.revision)return;
-  const attempt=rankedAttempt,captured={levelId:level.id,revision:level.revision,attemptId:attempt.id,moves:route.join(''),consent:true};
+  const attempt=rankedAttempt,captured={levelId:level.id,revision:level.revision,attemptId:attempt.id,moves:route.join(''),consent:true,...(attempt.date?{dailyDate:attempt.date}:{})};
   const scoreKey=attempt.id+':'+captured.moves;
   if(submittedKey===scoreKey)return;
   scorePending=true;updateScoreButton();refreshRankBanner();
   const status=$('score-status');status.hidden=false;status.textContent='Submitting the completed move replay…';
   try{
-    const r=await api('/api/scores',{method:'POST',auth:true,body:captured});
+    const r=await api('/api/scores',{method:'POST',auth:attempt.token,body:captured});
     if(!resultValid(r.result)||!resultValid(r.best))throw Error('invalid score');
     if(rankedAttempt===attempt){
       submittedKey=scoreKey;
       status.textContent='Verified online time: '+globalTime(r.result.elapsedMs)+'. '+r.result.pushes+' pushes, '+r.result.moves+' moves.'+(r.improved?' New personal best.':'');
+      savedFinish={attempt,result:r.result};
+      // The player may already be looking at the board while a slow finish is accepted.
+      // Invalidate its pre-finish read; keep their chosen metric and never resubmit the replay.
+      if($('leaderboard-dialog').open)void openRankings();else void showFinishStanding(savedFinish);
     }
-  }catch(e){if(rankedAttempt===attempt)status.textContent=e.status===401?'Your ranking session expired. Your local result is safe.':'Could not submit this ranked replay. You may retry while the attempt is still valid. Your local result is safe.';}
+  }catch(e){if(rankedAttempt===attempt&&attempt.date&&((e.status===409&&e.code==='daily_closed')||(e.status===404&&e.code==='attempt_unknown_or_expired'))){invalidateDispatch();void refreshDispatch();status.textContent='This daily closed before your finish was accepted. Your progress is saved.';submittedKey=scoreKey;}else if(rankedAttempt===attempt)status.textContent=e.status===401?'Your ranking session expired. Your local result is safe.':'Could not submit this ranked replay. You may retry while the attempt is still valid. Your local result is safe.';}
   if(rankedAttempt===attempt){scorePending=false;updateScoreButton();refreshRankBanner();}
 }
+function clearFinish(){
+ savedFinish=null;finishEpoch++;$('finish-standing').hidden=true;$('finish-retry').hidden=true;
+}
+const rankEntry=e=>resultValid(e)&&Number.isSafeInteger(e.rank)&&e.rank>0;
+const boardScope=()=>({levelId:level.id,revision:level.revision,date});
+function boardUrl(scope,category){
+ const q=new URLSearchParams({levelId:scope.levelId,revision:scope.revision,category});
+ if(scope.date)q.set('dailyDate',scope.date);
+ return '/api/leaderboard?'+q;
+}
+async function fetchBoard(scope,category,token=null){
+ const url=boardUrl(scope,category);
+ const r=await api(url,{auth:token,timeout:20000});
+ if(r.levelId!==scope.levelId||r.revision!==scope.revision||r.category!==category||
+    (scope.date&&r.dailyDate!==scope.date)||!Array.isArray(r.entries)||!Number.isSafeInteger(r.totalPlayers)||r.totalPlayers<0||
+    (r.totalPlayers===0)!==(r.entries.length===0)||!r.entries.every((e,i)=>rankEntry(e)&&e.rank===i+1)||
+    (r.myEntry!=null&&(!rankEntry(r.myEntry)||r.myEntry.rank>r.totalPlayers)))throw Error('The service returned an incomplete board');
+ return r;
+}
+function meTile(r){
+ const tile=$('my-rank');tile.replaceChildren();tile.hidden=false;
+ const label=document.createElement('small'),place=document.createElement('strong'),total=document.createElement('b');
+ label.textContent='Your world standing';place.textContent=r.myEntry?'#'+r.myEntry.rank:'Unranked';
+ total.textContent=r.totalPlayers+' ranked player'+(r.totalPlayers===1?'':'s');tile.append(label,place,total);
+}
+async function showFinishStanding(f){
+ const seq=++finishEpoch,valid=()=>savedFinish===f&&seq===finishEpoch&&rankedAttempt===f.attempt;
+ const box=$('finish-standing'),status=$('finish-state');
+ box.hidden=false;$('finish-leader').hidden=true;$('finish-self').hidden=true;$('finish-retry').hidden=true;
+ status.textContent='Finish accepted in '+globalTime(f.result.elapsedMs)+'. Checking the fastest player…';
+ try{
+   const a=f.attempt,r=await fetchBoard({levelId:a.levelId,revision:a.revision,date:a.date},'time',a.token);
+   if(!valid())return;
+   const winner=r.entries[0],me=r.myEntry;
+   if(!winner||!me)throw Error('Standings not ready');
+   $('finish-winner').textContent=winner.login;$('finish-time').textContent=globalTime(winner.elapsedMs);
+   $('finish-place').textContent='#'+me.rank+' of '+r.totalPlayers;
+   $('finish-best').textContent='Best '+globalTime(me.elapsedMs);
+   $('finish-leader').hidden=false;$('finish-self').hidden=false;
+   status.textContent='Your verified finish: '+globalTime(f.result.elapsedMs)+'.';
+ }catch{
+   if(!valid())return;status.textContent='Finish accepted in '+globalTime(f.result.elapsedMs)+'. Standings could not be loaded yet.';$('finish-retry').hidden=false;
+ }
+}
 async function openRankings(){
-  const dlg=$('leaderboard-dialog');
-  if(!dlg.open)openDialog(dlg);
-  const category=$('rank-category').value;
-  $('leaderboard-scope').textContent=level.title+(date?' · Rankings compare this puzzle, not the daily date.':'');
-  const stateEl=$('leaderboard-state'), table=$('rank-table'), first=$('ranked-first');
-  table.hidden=true;first.hidden=true;$('rank-rows').replaceChildren();stateEl.hidden=false;
-  const pb=date?data.daily[date]:data.completed[level.id];
-  $('personal-score').textContent=pb?'Local best run: '+pb.pushes+' pushes · '+pb.moves+' moves · '+timeText(pb.ms):'Local best: finish this trail to set one.';
-  $('global-board').hidden=true;$('my-rank').hidden=true;
-  updateOnline();$('ranked-start-panel').hidden=true;
-  if(!apiOrigin||!level.revision){stateEl.textContent='Global rankings are not connected yet. You can play and save local progress without an account.';return;}
-  stateEl.textContent='Fetching verified rankings…';
-  const l=level,epoch=++leaderboardEpoch;
-  try{
-    await initializing;
-    const url='/api/leaderboard?levelId='+encodeURIComponent(l.id)+'&revision='+encodeURIComponent(l.revision)+'&category='+encodeURIComponent(category);
-    if(currentToken()!==session.token&&!readPendingRestore())await checkSession();
-    const requestedToken=session.token;
-    let r;try{r=await api(url,{auth:requestedToken});}catch(e){
-      if(e.status!==401||!requestedToken)throw e;
-      retireRejectedToken(requestedToken);
-      if(currentToken()&&!readPendingRestore())await checkSession();
-      r=await api(url,{auth:session.token});
-    }
-
-    if(epoch!==leaderboardEpoch||!dlg.open||level.id!==l.id)return;
-    if(r.levelId!==l.id||r.revision!==l.revision||r.category!==category||!Array.isArray(r.entries))throw Error('invalid board');
-    session.connected=true;updateOnline();$('global-board').hidden=false;
-    if(Number.isSafeInteger(r.totalPlayers)&&r.totalPlayers>=0){
-      const pos=r.myEntry?.rank;
-      $('my-rank').textContent=Number.isSafeInteger(pos)&&pos>0&&pos<=r.totalPlayers?'Your rank: #'+pos+' of '+r.totalPlayers+' players':r.totalPlayers+' ranked player'+(r.totalPlayers===1?'':'s')+' · No personal rank yet.';
-      $('my-rank').hidden=false;
-    }
-    if(resultValid(r.firstSolver)){
-      first.textContent='First verified submission: '+r.firstSolver.login+' · '+globalTime(r.firstSolver.elapsedMs);
-      first.append(completionDate(r.firstSolver.completedAt));
-      first.hidden=false;
-    }
-    const rows=r.entries.slice(0,100).filter(e=>resultValid(e)&&Number.isSafeInteger(e.rank)&&e.rank>=1);
-    if(!rows.length){stateEl.textContent='No verified scores yet for this puzzle.';return;}
-    for(const e of rows){const tr=document.createElement('tr');for(const text of [e.rank,e.login,globalTime(e.elapsedMs),e.pushes,e.moves]){const td=document.createElement('td');td.textContent=text;tr.append(td);}tr.cells[1].append(completionDate(e.completedAt));$('rank-rows').append(tr);}
-    stateEl.hidden=true;table.hidden=false;
-  }catch{if(epoch===leaderboardEpoch&&dlg.open){session.connected=false;updateOnline();stateEl.textContent='Global rankings are offline. Your local trail is still available.';}}
+ const dlg=$('leaderboard-dialog');if(!dlg.open)openDialog(dlg);
+ const category=boardMetric,scope=boardScope(),epoch=++leaderboardEpoch;
+ const valid=()=>epoch===leaderboardEpoch&&dlg.open&&level.id===scope.levelId&&date===scope.date;
+ for(const b of document.querySelectorAll('[data-metric]'))b.setAttribute('aria-pressed',String(b.dataset.metric===category));
+ $('leaderboard-scope').textContent=level.title+(date?' · Daily challenge · '+date+' UTC':' · Collection puzzle');
+ const stateEl=$('leaderboard-state'),table=$('rank-table'),first=$('ranked-first');
+ table.hidden=true;first.hidden=true;$('fastest-card').hidden=true;$('board-retry').hidden=true;
+ $('rank-rows').replaceChildren();stateEl.hidden=false;$('global-board').hidden=false;$('my-rank').hidden=true;
+ updateOnline();$('ranked-start-panel').hidden=true;
+ if(!apiOrigin||!level.revision){stateEl.textContent='World rankings are not connected. You can still play this puzzle offline.';return;}
+ if(scope.date&&!dailyScopeValid()){
+   stateEl.textContent='No live daily board is available for this saved trail. Check today’s Daily Dispatch.';$('board-retry').hidden=false;void refreshDispatch();return;
+ }
+ stateEl.textContent='Fetching verified rankings…';
+ const renderBoard=r=>{
+   session.connected=true;updateOnline();meTile(r);$('board-retry').hidden=true;
+   const rows=r.entries.slice(0,50);$('rank-rows').replaceChildren();
+   if(!rows.length){stateEl.hidden=false;stateEl.textContent='No verified finishes yet. Complete a world run to set the first time.';return;}
+   stateEl.hidden=true;table.hidden=false;
+   const top=rows[0];$('fastest-card').hidden=false;
+   $('metric-heading').textContent=({time:'Fastest verified player',moves:'Fewest verified moves',pushes:'Fewest verified pushes'})[category];
+   $('metric-leader').textContent=top.login;$('metric-value').textContent=category==='time'?globalTime(top.elapsedMs):top[category]+' '+category;
+   for(const e of rows){const tr=document.createElement('tr');for(const val of [e.rank,e.login,globalTime(e.elapsedMs),e.pushes,e.moves]){const td=document.createElement('td');td.textContent=String(val);tr.append(td);}tr.cells[1].append(completionDate(e.completedAt));$('rank-rows').append(tr);}
+   if(resultValid(r.firstSolver)){first.textContent='First verified submission: '+r.firstSolver.login+' · '+globalTime(r.firstSolver.elapsedMs);first.append(completionDate(r.firstSolver.completedAt));first.hidden=false;}
+ };
+ // Never create a guest for a read. A public visitor need not wait for /session.
+ // When a stored bearer already exists, one request can return both top and personal rows.
+ let token=readPendingRestore()?null:currentToken();
+ try{
+   let r;
+   try{r=await fetchBoard(scope,category,token);}
+   catch(e){if(e.status!==401||!token)throw e;retireRejectedToken(token);token=null;r=await fetchBoard(scope,category);}
+   if(!valid())return;
+   if(token&&token!==currentToken())r={...r,myEntry:null};
+   renderBoard(r);
+ }catch(e){if(valid()){
+   if(e.status===409&&scope.date){invalidateDispatch();void refreshDispatch();}
+   stateEl.textContent=e.status===429?'Too many board requests. Wait a minute and try again.':'World standings didn’t load. Retry to see verified scores.';
+   $('board-retry').hidden=false;updateOnline();
+ }}
 }
 
 $('undo-btn').addEventListener('click',undo);$('restart-btn').addEventListener('click',restart);
 $('hint-btn').addEventListener('click',hint);$('pause-btn').addEventListener('click',pause);$('resume-btn').addEventListener('click',resume);
 $('levels-btn').addEventListener('click',()=>openPicker());$('levels-close').addEventListener('click',()=>closeDialog($('levels-dialog')));
-$('pack-select').addEventListener('change',e=>fillLevelGrid(e.target.value));$('daily-btn').addEventListener('click',()=>selectDaily());$('daily-open-btn').addEventListener('click',()=>selectDaily($('daily-date').value));
-$('daily-date').value=today();$('settings-btn').addEventListener('click',()=>openDialog($('settings-dialog')));
+$('pack-select').addEventListener('change',e=>fillLevelGrid(e.target.value));
+$('picker-prev').addEventListener('click',()=>fillLevelGrid(pickerPack,pickerPage-1));$('picker-next').addEventListener('click',()=>fillLevelGrid(pickerPack,pickerPage+1));
+$('daily-btn').addEventListener('click',showDispatch);$('daily-open-btn').addEventListener('click',showDispatch);
+$('dispatch-play').addEventListener('click',playDispatch);$('dispatch-retry').addEventListener('click',()=>{invalidateDispatch();void refreshDispatch();});
+$('dispatch-close').addEventListener('click',()=>closeDialog($('dispatch-dialog')));$('dispatch-later').addEventListener('click',()=>closeDialog($('dispatch-dialog')));
+$('settings-btn').addEventListener('click',()=>openDialog($('settings-dialog')));
 $('settings-close').addEventListener('click',()=>closeDialog($('settings-dialog')));
 $('theme-select').addEventListener('change',e=>{data.settings.theme=e.target.value==='light'?'light':'dark';applySettings();writeData();});
 $('timer-toggle').addEventListener('change',e=>{data.settings.timer=e.target.checked;applySettings();writeData();});
@@ -682,7 +793,11 @@ $('replay-btn').addEventListener('click',restart);$('victory-close').addEventLis
 $('leaderboard-btn').addEventListener('click',openRankings);
 $('leaderboard-close').addEventListener('click',()=>closeDialog($('leaderboard-dialog')));$('leaderboard-dialog').addEventListener('close',()=>leaderboardEpoch++);
 $('submit-score-btn').addEventListener('click',submitScore);
-$('rank-category').addEventListener('change',openRankings);
+for(const b of document.querySelectorAll('[data-metric]'))b.addEventListener('click',()=>{boardMetric=b.dataset.metric;void openRankings();});
+$('board-retry').addEventListener('click',openRankings);
+$('practice-only').addEventListener('click',()=>{cancelRanked('This run is private practice.');saveAttempt();});
+$('finish-retry').addEventListener('click',()=>{if(savedFinish)void showFinishStanding(savedFinish);});
+$('victory-board').addEventListener('click',()=>{closeDialog($('victory-dialog'));boardMetric='time';void openRankings();});
 $('ranked-start-btn').addEventListener('click',()=>startRankedRun());
 $('rank-cancel-btn').addEventListener('click',()=>cancelRanked('Ranked run ended. Local progress is saved.'));
 document.querySelectorAll('[data-dir]').forEach(b=>b.addEventListener('click',()=>step(b.dataset.dir)));
@@ -708,7 +823,8 @@ board.addEventListener('pointerup',e=>{
   step(Math.abs(dx)>=Math.abs(dy)?(dx>0?'R':'L'):(dy>0?'D':'U'));
 });
 board.addEventListener('pointercancel',()=>pointer=null);board.addEventListener('lostpointercapture',()=>pointer=null);
-document.addEventListener('visibilitychange',()=>{if(document.hidden){stopClock();saveAttempt();}else resumeClock();});
+document.addEventListener('visibilitychange',()=>{if(document.hidden){stopClock();saveAttempt();}else{resumeClock();invalidateDispatch();void refreshDispatch();}});
+window.addEventListener('pageshow',e=>{if(e.persisted){invalidateDispatch();void refreshDispatch();}});
 window.addEventListener('storage',e=>{
  if(e.key!==tokenKey&&e.key!==restoreKey)return;
  cancelRanked();session.token=null;session.user=null;
@@ -716,7 +832,13 @@ window.addEventListener('storage',e=>{
 });
 window.addEventListener('pagehide',()=>{stopClock();saveAttempt();});
 setInterval(()=>{if(state)$('elapsed').textContent=timeText(timeMs());},250);
+setInterval(updateDispatchDay,1000);
+const narrow=matchMedia('(max-width:760px)'),dpad=document.querySelector('.dpad');
+function layoutControls(){(narrow.matches?$('mobile-controls'):$('desktop-controls')).append(dpad);}
+narrow.addEventListener('change',layoutControls);layoutControls();
 applySettings();
 const starting=byId.get(data.active.levelId)||levels[0];
 openLevel(starting,data.active.date,{saveOld:false});
 initializing=initOnline();
+let invite=firstGuest;try{invite=invite&&!localStorage.getItem(inviteKey);if(invite)localStorage.setItem(inviteKey,'1');}catch{}
+if(invite)showDispatch();else{paintDispatch();void refreshDispatch();}
